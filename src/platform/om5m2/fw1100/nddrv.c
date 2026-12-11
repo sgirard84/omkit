@@ -19,8 +19,9 @@
  *    logs 2319 and gives 0 for any other: drv_tramp_nd (thunks.s) at 0x6023c858 gives 5 and 6 too. The Tv tables and the
  *    composition (frames = 1 << number, 0x6023ca85) take them as they are.
  * The values the firmware keeps (1710 = 5 or 6, the CP mode 7 or 8) outlive the module: without it the popup has an empty
- * row and the selector gives no ND (log 2319). Not tried on the camera yet: the frames of a 64-frame composition (this
- * camera has 3 DIGITAL_ND_9BIT_BAYER buffers, the OM-1 6), the live view simulation (1711), the shooting screen's sign */
+ * row and the selector gives no ND (log 2319). Used on the camera (0.4.0 test release): the menus, the CP button, the
+ * exposure. Not tried there yet: many 64-frame compositions (this camera has 3 DIGITAL_ND_9BIT_BAYER buffers, the OM-1 6),
+ * the live view simulation (1711); the pictures below (emulator only) */
 #include "omk_drv.h"
 #include "omk_core.h"
 #include "omk_log.h"
@@ -151,14 +152,281 @@ int drv_nd_install(u32 m)
     return 0;
 }
 
-/* Core loop: the CP Button Settings entry back after the firmware unpacked the GUI's data again. 1 - put back */
+/* The pictures of ND32 and ND64. The firmware's picture table (as in pictprof.c: u32 object pointers, unused numbers at one
+ * stub) has numbers for both but the stub there: the CP button's strip (80x60; lists 0x611b30c8 and 0x611b35c0: 9044..9047
+ * ND2..ND16, 9048 ND32, 11396 ND64) and the shooting screen's sign (56x28; 8286..8289 ND2..ND16, list 0x61071ca4 with 8290
+ * and 11005 after them; list 0x610eaacc with picture 1, the stub, for ND32 and ND64). The camera has no picture of a 3,
+ * a 6 next to a 4 or of ND with two wide digits: ours are put together here, at run time, from the camera's own pictures
+ * (nothing of the firmware's is in OMKit): "ND" and the 6 of ND16, the 4 of ND4, the 2 of ND2, a 3 made from the 8 of ND8
+ * without the left halves of its loops. Only their sign pixels (palette 10, 11, 12) are taken; the outline around them
+ * drawn again as the camera's is: 7 within a distance of sqrt 5 (strip), 7 next to the sign and 9 within 2 (sign) */
+#define IMG_RECORD0 0xa3091004u             /* -> the table */
+#define IMG_TABLE 0xa3435cccu
+#define IMG_STUB 0xa3435cb8u
+#define IMG_TYPE 14
+#define BITMAP_0B 0x0b
+#define INK_LO 10                           /* the sign: 10 face, 11 and 12 its edges */
+#define INK_HI 12
+#define PIC_MAX (80 * 60)
+#define LV_LIST 0x610eaaccu                 /* {u32 0xffff, 7, 7, picture} a choice, ND2.. */
+#define LV_CHOICE 16
+#define LV_STOCK_PIC 1                      /* ND32's and ND64's there: the stub */
+#define PICS 4
+
+typedef struct {
+    u16 pic;                                /* the source; 0 - clear the rectangle */
+    u8 sx0, sy0, sx1, sy1;                  /* its rectangle (the canvas's for a clear) */
+    u8 dx, dy;
+} pic_op;
+
+typedef struct {
+    u16 number, w, h;
+    u8 sign;                                /* 1 - the shooting screen's outline */
+    u8 nops;
+    const pic_op *ops;
+} pic_def;
+
+static const pic_op strip64[] = {{9047, 0, 0, 79, 29, 0, 0}, {9047, 40, 31, 50, 52, 29, 31}, {9045, 35, 31, 46, 52, 43, 31}};
+static const pic_op strip32[] = {{9047, 0, 0, 79, 29, 0, 0}, {9046, 36, 31, 46, 52, 30, 31}, {9044, 35, 31, 44, 52, 44, 31},
+                                 {0, 30, 37, 33, 39, 0, 0},  {0, 30, 40, 32, 42, 0, 0},     {0, 30, 43, 34, 43, 0, 0},
+                                 {0, 30, 44, 33, 46, 0, 0}};
+static const pic_op sign64[] = {{8289, 2, 0, 30, 27, 0, 0}, {8289, 43, 0, 53, 27, 30, 0}, {8287, 42, 0, 52, 27, 43, 0}};
+static const pic_op sign32[] = {{8289, 0, 0, 30, 27, 0, 0}, {8288, 43, 0, 52, 27, 32, 0}, {8286, 44, 0, 53, 27, 44, 0},
+                                {0, 32, 8, 36, 10, 0, 0},   {0, 32, 11, 35, 11, 0, 0},   {0, 32, 12, 34, 14, 0, 0},
+                                {0, 32, 15, 36, 18, 0, 0}};
+/* ND32's first: with max 5 only those */
+static const pic_def pic_defs[PICS] = {{9048, 80, 60, 0, 7, strip32}, {8290, 56, 28, 1, 7, sign32},
+                                       {11396, 80, 60, 0, 3, strip64}, {11005, 56, 28, 1, 3, sign64}};
+
+static u32 pic_obj[PICS];                   /* our objects (arena); 0 - not built */
+static u8 pics_state;                       /* 0 not tried yet, 1 built, 2 given up */
+
+static u32 rd32(u32 a)
+{
+    volatile const u8 *p = (volatile const u8 *)a;
+
+    return p[0] | p[1] << 8 | p[2] << 16 | (u32)p[3] << 24;
+}
+
+static void wr32(volatile u8 *p, u32 v)
+{
+    p[0] = v;
+    p[1] = v >> 8;
+    p[2] = v >> 16;
+    p[3] = v >> 24;
+}
+
+static int table_ok(void)
+{
+    return *(volatile const u32 *)IMG_RECORD0 == IMG_TABLE;
+}
+
+/* The sign pixels of picture `number`, w x h, BITMAP 0x0B (12-bit codes {palette index, repeat - 1}, five to a 64-bit word,
+ * none across a row), into px (others 0). 0, or -1 not the picture expected */
+static int pic_decode(u32 number, u32 w, u32 h, u8 *px)
+{
+    u32 o = ((volatile const u32 *)IMG_TABLE)[number], data, size, hdr, x = 0, y = 0, i, k, lo, hi, bit, code, c, run;
+
+    if (!o || o == IMG_STUB || (rd32(o) & 0xffff) != IMG_TYPE || rd32(o) >> 16 != w || (rd32(o + 4) & 0xffff) != h)
+        return -1;
+    size = rd32(o + 12);
+    data = rd32(o + 16);
+    hdr = rd32(data);
+    if (hdr >> 24 != BITMAP_0B || (hdr & 0xfff) != h - 1 || ((hdr >> 12) & 0xfff) != w - 1 || size > 4 + 8 * w * h)
+        return -1;
+    mem_set(px, 0, w * h);
+    for (i = 4; i + 8 <= size && y < h; i += 8) {
+        lo = rd32(data + i);
+        hi = rd32(data + i + 4);
+        for (k = 0; k < 5 && y < h; k++) {
+            bit = 12 * k;
+            code = (bit < 32 ? lo >> bit | (bit > 20 ? hi << (32 - bit) : 0) : hi >> (bit - 32)) & 0xfff;
+            c = code >> 4;
+            run = (code & 15) + 1;
+            if (x + run > w)
+                return -1;
+            if (c >= INK_LO && c <= INK_HI)
+                mem_set(px + y * w + x, c, run);
+            x += run;
+            if (x == w) {
+                x = 0;
+                y++;
+            }
+        }
+    }
+    return 0;
+}
+
+/* The outline around the sign of cv (w x h) */
+static void pic_outline(u8 *cv, u32 w, u32 h, u32 sign)
+{
+    int x, y, dx, dy, d, best;
+
+    for (y = 0; y < (int)h; y++)
+        for (x = 0; x < (int)w; x++) {
+            if (cv[y * w + x] >= INK_LO)
+                continue;
+            best = 99;
+            for (dy = -2; dy <= 2; dy++)
+                for (dx = -2; dx <= 2; dx++) {
+                    if (y + dy < 0 || y + dy >= (int)h || x + dx < 0 || x + dx >= (int)w || cv[(y + dy) * w + x + dx] < INK_LO)
+                        continue;
+                    d = dx * dx + dy * dy;
+                    if (d < best)
+                        best = d;
+                }
+            cv[y * w + x] = sign ? (best == 1 ? 7 : best <= 4 ? 9 : 0) : best <= 5 ? 7 : 0;
+        }
+}
+
+/* The codes of cv (out 0: count them only) */
+static u32 pic_encode(const u8 *cv, u32 w, u32 h, volatile u8 *out)
+{
+    u32 x, y, n = 0, run, code, bit, lo = 0, hi = 0;
+
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x += run) {
+            for (run = 1; x + run < w && run < 16 && cv[y * w + x + run] == cv[y * w + x]; run++)
+                ;
+            if (out) {
+                code = (u32)cv[y * w + x] << 4 | (run - 1);
+                bit = 12 * (n % 5);
+                if (bit < 32) {
+                    lo |= code << bit;
+                    if (bit > 20)
+                        hi |= code >> (32 - bit);
+                } else {
+                    hi |= code << (bit - 32);
+                }
+                if (n % 5 == 4) {
+                    wr32(out + 4 + n / 5 * 8, lo);
+                    wr32(out + 8 + n / 5 * 8, hi);
+                    lo = hi = 0;
+                }
+            }
+            n++;
+        }
+    if (out && n % 5) {
+        wr32(out + 4 + n / 5 * 8, lo);
+        wr32(out + 8 + n / 5 * 8, hi);
+    }
+    return n;
+}
+
+/* Picture d put together in cv (src: work space); its object, 0 if a source is not as expected or no memory */
+static u32 pic_build(const pic_def *d, u8 *cv, u8 *src)
+{
+    const pic_op *op;
+    u32 i, x, y, size;
+    volatile u8 *obj;
+
+    mem_set(cv, 0, d->w * d->h);
+    for (i = 0; i < d->nops; i++) {
+        op = &d->ops[i];
+        if (op->pic && pic_decode(op->pic, d->w, d->h, src))
+            return 0;
+        for (y = op->sy0; y <= op->sy1; y++)
+            for (x = op->sx0; x <= op->sx1; x++)
+                if (!op->pic)
+                    cv[y * d->w + x] = 0;
+                else if (src[y * d->w + x])
+                    cv[(y - op->sy0 + op->dy) * d->w + x - op->sx0 + op->dx] = src[y * d->w + x];
+    }
+    pic_outline(cv, d->w, d->h, d->sign);
+    size = 4 + (pic_encode(cv, d->w, d->h, 0) + 4) / 5 * 8;
+    obj = mem_alloc(24 + size);
+    if (!obj)
+        return 0;
+    wr32(obj, IMG_TYPE | (u32)d->w << 16);
+    wr32(obj + 4, d->h | 8u << 16);
+    wr32(obj + 8, 0);
+    wr32(obj + 12, size);
+    wr32(obj + 16, (u32)obj + 24);
+    wr32(obj + 20, 0);
+    wr32(obj + 24, ((d->h - 1) & 0xfff) | ((d->w - 1) & 0xfff) << 12 | (u32)BITMAP_0B << 24);
+    pic_encode(cv, d->w, d->h, obj + 24);
+    return (u32)obj;
+}
+
+static u32 pics_n(void)
+{
+    return max == ND_MAX ? PICS : PICS / 2;
+}
+
+/* Once, when the table is there: all of ours built, the table's numbers still the stub; otherwise none, given up */
+static void pics_build(void)
+{
+    volatile const u32 *t = (volatile const u32 *)IMG_TABLE;
+    u8 *cv, *src;
+    u32 i;
+
+    if (!table_ok())
+        return;
+    pics_state = 2;
+    for (i = 0; i < pics_n(); i++)
+        if (t[pic_defs[i].number] != IMG_STUB) {
+            log_printf(OMK_LOG_WARN, "live nd: picture %u not the stub, no ND32/ND64 pictures", pic_defs[i].number);
+            return;
+        }
+    cv = mem_alloc(2 * PIC_MAX);
+    if (!cv)
+        return;
+    src = cv + PIC_MAX;
+    for (i = 0; i < pics_n(); i++)
+        if (!(pic_obj[i] = pic_build(&pic_defs[i], cv, src))) {
+            log_printf(OMK_LOG_WARN, "live nd: picture %u could not be made, no ND32/ND64 pictures", pic_defs[i].number);
+            mem_free(cv);
+            for (i = 0; i < PICS; i++)
+                pic_obj[i] = 0;             /* what was built stays in the arena: never in the table */
+            return;
+        }
+    mem_free(cv);
+    pics_state = 1;
+}
+
+/* Ours into the table where the stub is, the sign list's ND32 and ND64 choices at our numbers while they are the stub's
+ * (GUI overlay data, CPU 0: ordinary writes). Count of words written */
+static u32 pics_put(void)
+{
+    volatile u32 *t = (volatile u32 *)IMG_TABLE, *l = (volatile u32 *)LV_LIST;
+    u32 i, n = 0;
+
+    if (pics_state != 1 || !table_ok())
+        return 0;
+    for (i = 0; i < pics_n(); i++)
+        if (t[pic_defs[i].number] == IMG_STUB) {
+            t[pic_defs[i].number] = pic_obj[i];
+            n++;
+        }
+    for (i = 0; i < 4; i++)
+        if (l[4 * i] != 0xffff || l[4 * i + 3] != 8286 + i)
+            return n;                       /* not the list we know */
+    for (i = 4; i < 4 + pics_n() / 2; i++)
+        if (l[4 * i] == 0xffff && l[4 * i + 3] == LV_STOCK_PIC) {
+            l[4 * i + 3] = pic_defs[2 * (i - 4) + 1].number;
+            n++;
+        }
+    return n;
+}
+
+/* Core loop: the CP Button Settings entry back after the firmware unpacked the GUI's data again, the pictures (made once
+ * the table is there) back in the table and the sign list. 1 - something put back */
 int drv_nd_service(void)
 {
-    if (!max || !cp_entry_stock())
+    int r = 0;
+
+    if (!max)
         return 0;
-    cp_entry_put();
-    puts++;
-    return 1;
+    if (!pics_state)
+        pics_build();
+    if (pics_put())
+        r = 1;
+    if (cp_entry_stock()) {
+        cp_entry_put();
+        r = 1;
+    }
+    puts += r;
+    return r;
 }
 
 /* For the log and INFO: the highest step (0 - not installed), the ND number now, the times the entry was put back */

@@ -9,9 +9,10 @@ and OMKit uses [semantic versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - **Live ND32 and Live ND64 (new module LIVEND, experimental).** The module adds ND32 (5 EV) and ND64 (6 EV) to the
-  camera's Live ND, in three places: the ND Number popup, the CP Button Settings, and the exposure. Core gives modules
-  these steps through API 22 (`nd_steps`). The module is not in the card bundle and has not run on a camera
-  yet. Choose ND16 or less before you start the camera without the OMKit card
+  camera's Live ND, in three places: the ND Number popup, the CP Button Settings, and the exposure. The CP button's
+  strip and the shooting screen show the signs ND32 and ND64, made on the camera from its own ND pictures. Core gives
+  modules these steps through API 22 (`nd_steps`). The module is in the card bundle and on. Choose ND16 or less before
+  you start the camera without the OMKit card
   ([docs/modules/livend/README.md](https://github.com/necrostaz/omkit/blob/main/docs/modules/livend/README.md)).
 
 ### Fixed

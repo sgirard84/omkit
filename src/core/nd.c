@@ -57,6 +57,6 @@ void nd_service(u32 now)
     nd.last = now;
     if (drv_nd_service()) {
         drv_nd_state(&max, &number, &put);
-        log_printf(OMK_LOG_DEBUG, "live nd: CP settings list put back (%u), ND number %u", put, number);
+        log_printf(OMK_LOG_DEBUG, "live nd: GUI data put back (%u), ND number %u", put, number);
     }
 }
