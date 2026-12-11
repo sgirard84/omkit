@@ -1,1 +1,0 @@
-python apps/isp_player/run.py
