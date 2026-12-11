@@ -6,6 +6,13 @@ and OMKit uses [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Contrast of the colour and monochrome profiles.** The contrast slider (-2..+2) of a profile had no effect: OMKit
+  gave the camera the profile's gradation as High Key, whose tone curve the camera takes whatever the contrast. The
+  profiles now have the gradation Normal, so their contrast acts, in the shots and in live view. Shots with a profile
+  also lose the lighter mid tones the High Key curve gave them.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added

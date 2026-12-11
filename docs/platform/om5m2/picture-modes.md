@@ -329,7 +329,7 @@ cell shows the active profile, but its dial does not step through profiles (choi
 
 A jump at the end of the shooting parameter reader fills the profile fields of `S` from the cells of the active set:
 raw mode 11/12, profile number, contrast, sharpness, 12 saturations (colour), tone H/M/L, filter, toning, level, grain,
-shading; overall saturation 0, gradation 1, effect 0. MakerNote then reads Color/Monochrome Profile n. The values are
+shading; overall saturation 0, gradation 0 (Normal), effect 0. MakerNote then reads Color/Monochrome Profile n. The values are
 prepared by the core task (22 settings reads each loop) and published under a sequence counter; the hook only copies.
 Not substituted when the raw mode in `S` is not Natural, in an ART bracketing frame, when 111 is not at variant 0
 (movie and scene modes), while the block is being rewritten, or for a monochrome shot when the allocator is not in its

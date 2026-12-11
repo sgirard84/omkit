@@ -135,7 +135,11 @@
 /* S fields */
 #define S_SHARP 28694                       /* u16 */
 #define S_CONTRAST 28700                    /* u16 */
-#define S_GRADATION 28702                   /* u16 */
+#define S_GRADATION 28702                   /* u16: setting 105 as it is, S -> D+5524 -> B+1797 */
+/* Gradation 0 is Normal. The tone choice 0x603e7f72 gives 1 (High Key, 0x60541d42), -1 (Low Key, 0x60541f42) and 2
+ * (Auto) a curve of their own before it looks at the contrast; only Normal takes the contrast curve (B+1796, -2..+2:
+ * 0x60540f42 .. 0x60541142; 0 - Natural's). A profile is Normal, so its contrast acts (firmware code) */
+#define GRADATION_NORMAL 0
 #define S_EFFECT 28705                      /* u8 */
 #define S_SATURATION 28732                  /* u16 */
 #define S_MODE 28735                        /* u8: 11 colour profile, 12 mono profile */
@@ -755,7 +759,7 @@ void drv_take_filter(u8 *s)
     put16(s, S_CONTRAST, b.contrast);
     put16(s, S_SHARP, b.sharp);
     put16(s, S_SATURATION, 0);
-    put16(s, S_GRADATION, 1);
+    put16(s, S_GRADATION, GRADATION_NORMAL);
     s[S_EFFECT] = 0;
     for (i = 0; i < 12; i++)
         put16(s, S_SAT12 + 2 * i, b.sat[i]);
