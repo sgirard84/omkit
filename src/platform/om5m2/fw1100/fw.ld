@@ -108,6 +108,10 @@ nd_three = 0x6023c869;                  /* the case of 3: mov (84,sp),a0; d2 x 3
 nd_four = 0x6023c873;                   /* the case of 4: extb d2; asl2 d2; mov (84,sp),a0; movbu d2,(a0) */
 nd_bad = 0x6023c87b;                    /* the error path: 0 steps, log 2319 with d0 */
 nd_done = 0x6023c896;                   /* ret [d2,d3,a2,a3],80 */
+nd_slow_back = 0x6023bcc9;              /* the Live ND slowest frame 0x6023bcc4 after cmp 1,d0: beq 0x6023bcd5 */
+nd_slow_store = 0x6023bce7;             /* its movhu d0,(4,a1); retf [],0 */
+nd_total_back = 0x6023c8ca;             /* frame -> total after its lookup: mov (0xa26ffa10),d1 */
+nd_frame_back = 0x6023c94a;             /* total -> frame after its lookup: mov (0xa26ffa10),d1 */
 /* the look's grain, graindrv.c: S and A */
 grain_sel_back = 0x603ecda8;            /* the selector 0x603ecda1 past mov a0,a2; inc4 a2; mov (a2),a1; movbu (16,a1),d0 */
 grain_set_back = 0x6036fc79;            /* past mov (a2),a0; mov (24,a0),a0 at 0x6036fc74 */

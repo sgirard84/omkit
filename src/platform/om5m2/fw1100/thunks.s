@@ -1932,3 +1932,113 @@ nd_four_j:
 	jmp	nd_four
 nd_bad_j:
 	jmp	nd_bad
+
+# Live ND frames of 1/8 s at most above ND16 (nddrv.c). Above 16 frames the camera fails at the end of a shot whose frames
+# are longer than 1/8 s (ND32 4 s works, 5 s fails; ND64 8 s works, 10 s fails), while 16 frames of 3.75 s work. The two
+# conversions of the exposure module, frame Tv -> total Tv 0x6023c899 and total -> frame 0x6023c902, call the common part
+# 0x6023c7c1, which leaves on their stack: (16,sp) the Tv table (s16, APEX x 256; indexes 0..2 special values, 3 = 60 s),
+# (20,sp) the ND steps, (21,sp) the table's last index, (22,sp) the index of the Tv given. Both then look the result up with
+# mov (16,sp),a0; extbu d1; add d1,d1; movhu (d1,a0),d2 (6 bytes; d1 the result's index), in place of which these jump.
+# ND_EIGHTH: a0 the table -> d0 the index of 1/8 s (768) when the steps are more than 4 EV (ND32, ND64; a step is
+# table[4] - table[3]: 86, 128 or 256), else 0. d1, d2 change; a1 keeps the result's index meanwhile
+	.macro	ND_EIGHTH
+	movhu	(8,a0),d2
+	exth	d2
+	movhu	(6,a0),d0
+	exth	d0
+	sub	d0,d2				# a step's units
+	movbu	(20,sp),d1
+	clr	d0
+nd_ev\@:
+	cmp	0,d1
+	beq	nd_evd\@
+	add	d2,d0
+	add	-1,d1
+	bra	nd_ev\@
+nd_evd\@:
+	cmp	1152,d0				# ND16: 1032 or 1024; ND32: 1290 or 1280
+	ble	nd_none\@
+	movbu	(21,sp),d2
+	mov	3,d1
+nd_find\@:
+	cmp	d2,d1
+	bhi	nd_none\@
+	mov	d1,d0
+	add	d0,d0
+	movhu	(d0,a0),d0
+	cmp	768,d0
+	beq	nd_found\@
+	add	1,d1
+	bra	nd_find\@
+nd_none\@:
+	clr	d1
+nd_found\@:
+	mov	d1,d0
+	.endm
+
+# The exposure's slowest frame Tv for Live ND, 0x6023bcc4 (rule 26 of the Tv limit table 0x6058aa88, request 7745 on):
+# by the ND number (29,a0): 1 -> 32 s, 2 -> 16 s, 3 -> 8 s, any other -> 4 s (ND16: 60 s in all; the aperture stops
+# there), written to (4,a1), retf. The OM-3 has 5 -> 2 s and 6 -> 1 s; here 5 and 6 get 1/8 s (ND32 4 s, ND64 8 s in
+# all), the others go to the stock cases (cmp 1,d0 and on, flags as left here). Only d0, as the original
+const_nd_eighth = 768
+	.global	_drv_tramp_nd_slow
+_drv_tramp_nd_slow:
+	movbu	(29,a0),d0
+	cmp	5,d0
+	bcs	nd_slow_stock
+	cmp	6,d0
+	bhi	nd_slow_stock
+	mov	const_nd_eighth,d0
+	jmp	nd_slow_store			# movhu d0,(4,a1); retf [],0
+nd_slow_stock:
+	cmp	1,d0
+	jmp	nd_slow_back			# beq 0x6023bcd5 and on
+
+# 0x6023c8c4 in frame -> total: a frame longer than 1/8 s gives the total of 1/8 s frames (the index of 1/8 s less the steps,
+# never below 3 as 1/8 s is at index 12 or more and the steps at most 18, 12, 6)
+	.global	_drv_tramp_nd_total
+_drv_tramp_nd_total:
+	extbu	d1
+	mov	d1,a1
+	movbu	(22,sp),d0
+	cmp	3,d0
+	bcs	nd_total_get			# a special value: as the firmware gives it
+	mov	(16,sp),a0
+	ND_EIGHTH
+	cmp	0,d0
+	beq	nd_total_get
+	movbu	(22,sp),d1
+	cmp	d0,d1
+	bcc	nd_total_get			# frames of 1/8 s or shorter
+	movbu	(20,sp),d1
+	sub	d1,d0
+	mov	d0,a1
+nd_total_get:
+	mov	a1,d1
+	mov	(16,sp),a0
+	add	d1,d1
+	movhu	(d1,a0),d2
+	jmp	nd_total_back
+
+# 0x6023c944 in total -> frame: frames of 1/8 s at the longest
+	.global	_drv_tramp_nd_frame
+_drv_tramp_nd_frame:
+	extbu	d1
+	mov	d1,a1
+	movbu	(22,sp),d0
+	cmp	3,d0
+	bcs	nd_frame_get
+	mov	(16,sp),a0
+	ND_EIGHTH
+	cmp	0,d0
+	beq	nd_frame_get
+	mov	a1,d1
+	cmp	d0,d1
+	bcc	nd_frame_get
+	mov	d0,a1
+nd_frame_get:
+	mov	a1,d1
+	mov	(16,sp),a0
+	add	d1,d1
+	movhu	(d1,a0),d2
+	jmp	nd_frame_back

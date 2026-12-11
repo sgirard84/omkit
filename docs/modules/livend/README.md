@@ -7,7 +7,7 @@ steps.
 
 > **Status: experimental.** ND32 and ND64 were used on a camera with the 0.4.0 test release: the menus, the CP button
 > and the exposure work. The ND32 and ND64 signs of the CP button's strip and of the shooting screen came after that test
-> and were checked in the emulator only.
+> and were checked in the emulator only. The limit of 4 s (ND32) and 8 s (ND64) works on the camera: the aperture stops there.
 
 ## 1. Getting started
 
@@ -36,6 +36,16 @@ On a card put together by hand:
 | the CP button's strip (hold the CP button and turn a dial) | the cells **ND32** and **ND64** after ND16 |
 | the shooting screen with Live ND On | the sign **ND32** or **ND64** in front of **-LV** |
 | shooting with Live ND On | the exposure takes 5 or 6 EV for ND32 or ND64; the camera combines 32 or 64 frames |
+| the shutter speed at ND32 or ND64 | **4 s at the longest with ND32, 8 s with ND64** (ND2 to ND16 keep 60 s) |
+
+**Why ND32 and ND64 stop at 4 s and 8 s.** Each of the 32 or 64 frames may last 1/8 s at most. With longer frames
+the OM-5 Mark II fails at the end of the shot, when it writes the picture: on the camera ND32 at 4 s worked and at 5 s
+failed, ND64 at 8 s worked and at 10 s failed, with noise reduction on or off. ND16 at 60 s (16 frames of 3.75 s) works.
+The OM-3, which has ND64 of its own, converts the shutter speeds the same way, but its image processor has twice the
+Live ND buffers (6, the OM-5 Mark II 3). So LIVEND holds the frames at 1/8 s: the slowest speed the camera offers at ND32
+is 4 s and at ND64 8 s, as 60 s is at ND16: in A mode the aperture stops where the shutter speed reaches the limit,
+and a longer speed set before is shot at that limit. (The OM-3 gives ND32 frames of 2 s and ND64 frames of 1 s, 60 s in
+all; the OM-5 Mark II firmware gives every step above ND8 the frames of ND16, 4 s.)
 
 The names in the menus are the camera's own, in every language. The camera has no picture for the signs ND32 and ND64:
 LIVEND puts them together when the camera starts, from the camera's own pictures of ND2 to ND16, in the same font.
@@ -62,7 +72,9 @@ ND32 and ND64 out of its cycle in CP Button Settings.
 
 These points need a test on a camera:
 
-- the image at ND32 and ND64 over many shots: the OM-5 Mark II has 3 frame buffers for Live ND where the OM-1 has 6;
+- the image at ND32 and ND64 over many shots: the OM-5 Mark II has 3 frame buffers for Live ND where the OM-1 and the
+  OM-3 have 6;
+- what the camera shows at ND32 and ND64 when a longer shutter speed was set before;
 - the live view simulation (Live ND Shooting, LV Simulation) at ND32 and ND64;
 - the EXIF data of the shots;
 - the signs ND32 and ND64 of the CP button's strip and of the shooting screen, on the camera.

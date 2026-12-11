@@ -17,7 +17,18 @@
  *  - the exposure module's step selector 0x6023c84d (after the provider callback (0xa26ffa0c) filled the ND settings: +28
  *    on, +29 the number) turns the number 1..4 into steps of the EV step (85/128/256 -> 3/2/1 a stop) at (84,sp) and
  *    logs 2319 and gives 0 for any other: drv_tramp_nd (thunks.s) at 0x6023c858 gives 5 and 6 too. The Tv tables and the
- *    composition (frames = 1 << number, 0x6023ca85) take them as they are.
+ *    composition (frames = 1 << number, 0x6023ca85) take them as they are;
+ *  - but the camera fails at the end of a shot of more than 16 frames when they are longer than 1/8 s (on the camera:
+ *    ND32 4 s works, 5 s fails; ND64 8 s works, 10 s fails; ND16 60 s, 3.75 s frames, works; noise reduction off changes
+ *    nothing). The OM-3 1.1 (E147), which has ND64, has the same conversions and Tv tables; it differs in the image
+ *    engine (6 DIGITAL_ND_9BIT_BAYER buffers to our 3) and in the frame_max table 0x6023c982 (30 per second of the total,
+ *    up to 960 to our 240; at ND32 5 s both give 151, so not the cause). So the frames are held at 1/8 s at the longest
+ *    above ND16. The exposure's own limit: rule 26 (Live ND on) of the Tv limit table 0x6058aa88 calls 0x6023bcc4, the
+ *    slowest frame by number (ND2 32 s, ND4 16 s, ND8 8 s, any other 4 s; the OM-3 has ND32 2 s, ND64 1 s): there
+ *    drv_tramp_nd_slow gives 5 and 6 1/8 s, so the program stops the aperture (A) or the shutter at ND32 4 s, ND64 8 s,
+ *    as at ND16 60 s. Besides, drv_tramp_nd_total / drv_tramp_nd_frame in the lookups of frame -> total 0x6023c899 and
+ *    total -> frame 0x6023c902 (the shutter speed shown, 0x614ba17d; call 131367) keep the same limit. ND2..ND16
+ *    unchanged.
  * The values the firmware keeps (1710 = 5 or 6, the CP mode 7 or 8) outlive the module: without it the popup has an empty
  * row and the selector gives no ND (log 2319). Used on the camera (0.4.0 test release): the menus, the CP button, the
  * exposure. Not tried there yet: many 64-frame compositions (this camera has 3 DIGITAL_ND_9BIT_BAYER buffers, the OM-1 6),
@@ -41,10 +52,16 @@
 #define CP_STOCK_LIST 0x61193dc0u
 #define CP_STOCK_N 10
 #define SEL_SITE 0x6023c858u                /* cmp 3,d0; beq 0x6023c869; cmp 4,d0 */
+#define SLOW_SITE 0x6023bcc4u               /* Live ND's slowest frame: movbu (29,a0),d0; cmp 1,d0 */
+#define TOTAL_SITE 0x6023c8c4u             /* frame -> total's lookup: mov (16,sp),a0; extbu d1; add d1,d1; movhu */
+#define FRAME_SITE 0x6023c944u              /* total -> frame's, the same */
 #define ND_STOCK_MAX 4
 #define ND_MAX 6                            /* ND64; drv_tramp_nd takes 5..6 */
 
 extern void drv_tramp_nd(void);
+extern void drv_tramp_nd_slow(void);
+extern void drv_tramp_nd_total(void);
+extern void drv_tramp_nd_frame(void);
 
 /* 1710's values 1..6 (bytes), 2228's (u16) with ND32 and ND64, the CP Button Settings list with their cells. Constants of
  * the core image: the settings server and the GUI only read them */
@@ -122,6 +139,8 @@ int drv_nd_supported(void)
 int drv_nd_install(u32 m)
 {
     static const u8 before[5] = {0xa0, 0x03, 0xc8, 0x0f, 0xa0};
+    static const u8 lookup[5] = {0x5c, 0x10, 0x15, 0xe5, 0xf4};
+    static const u8 slow[5] = {0xf8, 0x40, 0x1d, 0xa0, 0x01};
     volatile const u8 *v = mem8(STOCK_ND_VALUES);
     volatile const u16 *c = mem16(STOCK_CP_VALUES);
     u32 i;
@@ -140,7 +159,14 @@ int drv_nd_install(u32 m)
     for (i = 0; i < CP_STOCK_VALUES; i++)
         if (c[i] != cp_stock_values[i])
             return 1;
-    rc = drv_code_jump(SEL_SITE, before, (void *)drv_tramp_nd);
+    /* the frame limit first: alone it changes nothing (it acts on more than 4 EV of steps, which only the selector gives) */
+    rc = drv_code_jump(SLOW_SITE, slow, (void *)drv_tramp_nd_slow);
+    if (!rc)
+        rc = drv_code_jump(TOTAL_SITE, lookup, (void *)drv_tramp_nd_total);
+    if (!rc)
+        rc = drv_code_jump(FRAME_SITE, lookup, (void *)drv_tramp_nd_frame);
+    if (!rc)
+        rc = drv_code_jump(SEL_SITE, before, (void *)drv_tramp_nd);
     if (rc)
         return rc == 1 ? 1 : 2;
     max = m;
