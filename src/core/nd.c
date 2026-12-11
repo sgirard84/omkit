@@ -16,6 +16,24 @@ static struct {
     u32 max, last;
 } nd;
 
+/* [module] probe = off | log | merge | group | chain | takeover: platform nddrv.c, docs/modules/livend/README.md */
+static void probe_setup(omk_mod *m)
+{
+    const char *v = cfg_str(m->name, "probe", "off");
+    u32 mode = str_ieq(v, "log") ? 1 : str_ieq(v, "merge") ? 2 : str_ieq(v, "group") ? 3 : str_ieq(v, "chain") ? 4 :
+               str_ieq(v, "takeover") ? 5 : 0;
+    int rc;
+
+    if (!mode) {
+        if (!str_ieq(v, "off"))
+            log_printf(OMK_LOG_WARN, "live nd: probe = %s: off, log, merge, group, chain or takeover, taking off", v);
+        return;
+    }
+    rc = drv_nd_probe(mode);
+    if (rc)
+        log_printf(OMK_LOG_WARN, "live nd: probe not installed (%d)", rc);
+}
+
 int nd_steps(omk_mod *m, u32 max)
 {
     u32 top = drv_nd_supported();
@@ -40,6 +58,7 @@ int nd_steps(omk_mod *m, u32 max)
     }
     nd.owner = m;
     nd.max = max;
+    probe_setup(m);
     return max;
 }
 
@@ -52,6 +71,8 @@ void nd_service(u32 now)
 {
     u32 max, number, put;
 
+    if (nd.max)
+        drv_nd_probe_service();
     if (!nd.max || now - nd.last < CHECK_MS)
         return;
     nd.last = now;

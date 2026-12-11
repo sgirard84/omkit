@@ -462,3 +462,932 @@ void drv_nd_state(u32 *m, u32 *number, u32 *put)
     *number = drv_setting_read(ID_ND);
     *put = puts;
 }
+
+/* The probe ([LIVEND] probe, core/nd.c): how the capture's composition (ISEQ, iseq_nd*) goes, to learn whether frames can
+ * be merged while they come in (the way past the 16 frames of a composition). The ISEQ task (CPU 0) adds every frame with
+ * 0x6067c8c9 (d0 0 light / 1 dark, d1 its buffer id; the light one at index (0xa273f7ee), entries {u16 id, x, y, w, h} at
+ * 0xa273f7f0, the output's id at 0xa273f7ec, all set from the shot's start 0x6067c0e4); after the last frame 0x6067c9f2
+ * builds the parameters of job 11 (0xa273f898 for light: per input {u32 address, u16 x, y, w, h}, +384 the output's
+ * address, +396 the count, +400..408 three words, +412 four more) and asks for it with 0x6067ceea {callback, context,
+ * parameters}; the engine ends in 0x6067cda6 (light) or 0x6067ce45 (dark), which set the ISEQ's event flag.
+ * On the camera (ND16, 3 s: 16 frames 193 ms apart): every frame has a buffer of its own (17 with the output, about
+ * 32.8 MB each), the firmware's job of 16 inputs takes 137 ms, one of ours of 2 inputs during the frames 30 ms.
+ * Modes (all from the second shot on for our jobs: they take the three words and the four of the firmware's last light
+ * request, and before that are skipped):
+ *  - log: those four hooks record times and values; the core loop writes them to the log once the camera is quiet;
+ *  - merge: also, as the 9th light frame comes in, a job of ours merges frames 0 and 1 into the composition's output
+ *    buffer (the firmware writes it again from all frames at the end);
+ *  - group: a composition of 16 light frames made in two levels, as it would be beyond 16: as the 9th frame comes in,
+ *    frames 0..7 merged into frame 0's buffer (in place); at the firmware's request, frames 8..15 into frame 8's buffer,
+ *    both waited for, and the firmware's request changed to those 2 inputs (its output, words as they are). Should either
+ *    job fail, the firmware's request goes as it was. On the camera: all jobs ended with 0 and the exposure was right,
+ *    but the light trail was lost: a job whose output is one of its inputs does not give the merge;
+ *  - chain: the same two levels with no job writing over one of its inputs: as the 9th frame comes in, frames 0..7 into
+ *    the composition's output buffer; at the request, frames 8..15 into frame 0's buffer, those two results into frame
+ *    1's, and the firmware's request changed to frame 1's buffer twice into its output. On the camera: the light trail
+ *    and the exposure as the firmware's own (8 inputs 76 ms, 2 inputs 30 ms): a merged image is a good input again.
+ * In every mode, the allocations from the frames' pool 0x6b00 (the buffer manager: 0x604125b2 allocates, d0 the pool, a0
+ * where the id goes; 0x6041271e frees; 0x60412c0d a pool's free buffers) with their callers, and the pool's free buffers
+ * as every frame comes in. On the camera at ND32 4 s and ND64 8 s: 16 frames 120 ms apart, then none until the request
+ * at the end of the exposure (the picture is the first 2 s). The pool has 19 buffers; the capture allocates one per frame
+ * about 3 ms before it comes in, 4 ahead, and once the pool is empty asks again every 240 ms until the exposure ends:
+ * frames past 16 are lost for want of a buffer.
+ *  - takeover: the composition made by us, buffers given back as it goes, for any number of frames. The firmware keeps
+ *    frame 0 in its list (it frees it at the end); every later frame is taken from 0x6067c8c9 (it returns 0 at once,
+ *    the ISEQ has taken its reference already) into our list. Every 4 frames merged into a buffer of the pool and, once
+ *    the job ended, those frames given back (0x6041271e); two results of the same number of frames merged in turn, so
+ *    every frame weighs the same. At the firmware's request (its list: frame 0 alone): the jobs finished, the results
+ *    merged into one, that one copied into frame 0's buffer (2 inputs, itself twice: no job writes over one of its
+ *    inputs), given back, and the request changed to frame 0's buffer twice. On any failure every buffer of ours is
+ *    given back and the request goes as it is (the picture wrong, never the pool).
+ *    On the camera (ND16 3 s, ND32 4 s): every frame taken, every job 0, the pool never short (32 of 32 frames), the
+ *    exposure right but no light trail. A frame's message (its capture slot, 0x602bc414 -> its 0x6b00 buffer; the slot
+ *    holds a 0x0100 buffer too) may come before its data is in the 0x6b00 buffer: the first group jobs ran at the hook
+ *    of their 4th frame (chain's, which worked, a frame or more after). Not that: with the jobs 1 or 2 frames later, the
+ *    same (and the last group, merged at the request, brought no trail either). The add itself (0x6067c8c9) only writes
+ *    the entry and the count. So the test now: the variants of NDP_VAR_*, shot by shot (a group's job a frame later):
+ *    the result handed to the firmware's list as entry 1 (count 2; the firmware gives it back) or copied into frame 0's
+ *    (count 1), from groups as the frames come in or one job of all at the request.
+ *    The flashlight trail proved too hard to judge (even the firmware's own shots lost it); with a running stopwatch on a
+ *    phone instead (the seconds digit shows the span merged) every variant matches the firmware's own composition, and
+ *    variant a (NDP_VAR_TREE, now on every shot) merges 32 of 32 frames at ND32 4 s and 64 of 64 at ND64 8 s, the pool
+ *    never below 4 free, the picture covering the whole exposure (the firmware's own: 16 frames, the first 2 s).
+ *    Left: the first shot after power-on (no light request seen yet for the words), counts not a power of two (weights),
+ *    the 4 s / 8 s cap.
+ * Everything the hooks touch is in arena memory (uncached); they do nothing off CPU 0, but for the allocation's record */
+#define NDP_FRAME_SITE 0x6067c8c9u
+#define NDP_REQ_SITE 0x6067ceeau
+#define NDP_LDONE_SITE 0x6067cda6u
+#define NDP_DDONE_SITE 0x6067ce45u
+#define NDP_LIGHT_CB 0x6067cda6u            /* a request's word 0 for light */
+#define NDP_OUT_ID 0xa273f7ecu              /* u16 */
+#define NDP_COUNT 0xa273f7eeu               /* u16: light frames in */
+#define NDP_ENTRY 0xa273f7f0u               /* 16 x {u16 id, x, y, w, h} */
+#define NDP_MERGE_AT 8                      /* our first job as the frame of this index comes in */
+#define NDP_GROUP 8                         /* group: frames per job */
+#define NDP_FULL 16
+#define NDP_WAIT_MS 1000                    /* group: our jobs waited for this long at the most */
+#define NDP_QUIET_US 5000000u               /* the log written this long after the last event... */
+#define NDP_WAIT_US 70000000u               /* ...if the composition ended (or after this long anyway) */
+#define NDP_TEV 200
+#define NDP_IEV 48
+#define NDP_AEV 200
+#define NDP_TAKE_G 4                        /* takeover: frames per first-level job */
+#define NDP_PEND 24                         /* takeover: frames waiting for their job */
+#define NDP_RES 8                           /* takeover: results waiting for their pair */
+#define NDP_CTX_WORDS 28620                 /* the ISEQ context's four words of the frame (x, y, w, h of an entry) */
+#define NDP_POOL 0x6b00u                    /* the frames' (PRIM_DIGITAL_ND_BAYER) */
+#define NDP_ALLOC_SITE 0x604125b2u
+#define NDP_PARAM_WORDS 105                 /* 420 bytes */
+#define NDP_P_OUT 96                        /* words */
+#define NDP_P_N 99
+#define NDP_P_K 100
+#define NDP_P_RECT16 206                    /* u16 */
+
+enum { MODE_LOG = 1, MODE_MERGE, MODE_GROUP, MODE_CHAIN, MODE_TAKE };
+/* takeover's variants, shot by shot: groups of 4 as the frames come in, the result handed to the firmware's list as its
+ * 2nd entry; all frames in one job at the request, copied into frame 0's buffer; the same, handed */
+enum { NDP_VAR_TREE, NDP_VAR_WHOLE_COPY, NDP_VAR_WHOLE_HAND, NDP_VAR_KEEP_CTX, NDP_VAR_KEEP_ENTRY };
+/* (all three without a trail: so now no frame taken, the firmware's list whole, and our one job of the 16 at the request
+ * with the four words of each frame read at its hook (ctx) or from the firmware's list (entry), both logged; the result
+ * copied into frame 1's buffer and the request changed to it twice, as chain did) */
+enum { EV_LIGHT = 1, EV_DARK, EV_REQ, EV_SUBMIT, EV_SKIP, EV_WAIT, EV_CHANGED, EV_FWDONE, EV_DONE, EV_ALLOC, EV_TAKE, EV_RETIRE, EV_NOALLOC,
+       EV_DROP, EV_LEFT, EV_TAKEN, EV_WORDS };
+enum { SKIP_NOREQ = 1, SKIP_BUSY, SKIP_NOTDONE, SKIP_FAILED, SKIP_COUNT, SKIP_TAKE, SKIP_STUCK };
+
+typedef struct {
+    u32 t;                                  /* drv_ticks */
+    u32 c;
+    u16 b;
+    u8 kind, a;
+} ndp_ev;
+
+typedef struct {
+    u16 id;                                 /* buffer */
+    u16 w[4];                               /* the four words of its frame (a result: those of its first input) */
+    u8 own;                                 /* 1 - ours to give back; 0 - frame 0, the firmware's */
+    u8 n;                                   /* frames in it */
+} ndp_item;
+
+typedef struct {
+    u32 param[NDP_PARAM_WORDS];             /* ours, first: 16-aligned */
+    u32 rec[19];
+    u32 ntev, niev, naev, last, dark, have, shots;
+    u32 posted, ended, failed;              /* our jobs in this composition: posted, ended (callbacks), not 0 among them */
+    u32 k[3];                               /* +400..408 of the firmware's last light request */
+    u16 rect[4];                            /* +412 */
+    u32 req[8];                             /* that request: input 0 {address, x y, w h}, input 1's address, output, count */
+    ndp_ev tev[NDP_TEV];                    /* the task's (ISEQ, CPU 0) */
+    ndp_ev iev[NDP_IEV];                    /* the interrupts' (end callbacks) */
+    ndp_ev aev[NDP_AEV];                    /* the frames' pool's allocations (any CPU) */
+    /* takeover */
+    u32 frames;                             /* light frames of this composition */
+    u32 take, bad, busy, stuck;             /* taken over; something failed; a job of ours running; one never ended */
+    u32 lag, tshots;                        /* frames that must have come in after a group's last before its job; shots */
+    u32 var;                                /* the test's variant of this shot (NDP_VAR_*) */
+    u32 npend, nres, jn, freed, dropped;
+    ndp_item f0, jout;                      /* frame 0; the running job's output */
+    ndp_item pend[NDP_PEND], res[NDP_RES], jin[NDP_FULL];
+} ndp_t;
+
+extern void drv_tramp_ndp_frame(void);
+extern void drv_tramp_ndp_req(void);
+extern void drv_tramp_ndp_ldone(void);
+extern void drv_tramp_ndp_ddone(void);
+extern void drv_tramp_ndp_done(void);
+extern void drv_tramp_ndp_alloc(void);
+u32 drv_fw_buf_free(u32 pool);
+void drv_ndp_alloc(u32 pool, u32 caller);
+u32 drv_fw_buf_addr(u32 id);
+u32 drv_fw_nd_merge(volatile u32 *rec);
+u32 drv_ndp_frame(u32 type, u32 id, u32 ctx);
+u32 drv_fw_buf_alloc(u32 pool, u16 *id);
+u32 drv_fw_buf_release(u32 id);
+void drv_ndp_req(u32 req);
+void drv_ndp_fwdone(u32 result, u32 dark);
+void drv_ndp_done(u32 result);
+
+static volatile ndp_t *ndp;                 /* set once, before the hooks */
+static u32 ndp_mode;
+
+static void ndp_put(volatile ndp_ev *list, volatile u32 *n, u32 max, u32 kind, u32 a, u32 b, u32 c)
+{
+    u32 i = *n, t = drv_ticks();
+
+    if (i < max) {
+        list[i].t = t;
+        list[i].kind = kind;
+        list[i].a = a;
+        list[i].b = b;
+        list[i].c = c;
+    }
+    *n = i + 1;
+    ndp->last = t;
+}
+
+static void ndp_task(volatile ndp_t *p, u32 kind, u32 a, u32 b, u32 c)
+{
+    ndp_put(p->tev, &p->ntev, NDP_TEV, kind, a, b, c);
+}
+
+static u16 ndp_id(u32 entry)
+{
+    return *(volatile u16 *)(NDP_ENTRY + 10 * entry);
+}
+
+/* Input i of parameters q: buffer id with the four words of light entry `entry` */
+static void ndp_input_id(volatile u32 *q, u32 i, u32 id, u32 entry)
+{
+    volatile u16 *e = (volatile u16 *)(NDP_ENTRY + 10 * entry), *q16 = (volatile u16 *)q;
+    u32 k;
+
+    q[3 * i] = drv_fw_buf_addr(id);
+    for (k = 0; k < 4; k++)
+        q16[6 * i + 2 + k] = e[1 + k];
+}
+
+/* The light entry `entry` itself (its buffer and its words) */
+static void ndp_input(volatile u32 *q, u32 i, u32 entry)
+{
+    ndp_input_id(q, i, ndp_id(entry), entry);
+}
+
+/* Our job: n inputs, buffers ids[i] (0: light entry words[i]'s own) with the four words of light entry words[i], into
+ * buffer out, with the words of the last light request. 1 posted */
+static int ndp_job_ids(volatile ndp_t *p, u32 n, const u16 *ids, const u8 *words, u32 out)
+{
+    volatile u16 *q16 = (volatile u16 *)p->param;
+    u32 i, rc, first = ids[0] ? ids[0] : ndp_id(words[0]);
+
+    if (!p->have) {
+        ndp_task(p, EV_SKIP, SKIP_NOREQ, first, 0);
+        return 0;
+    }
+    if (p->ended != p->posted) {            /* our parameters still in use */
+        ndp_task(p, EV_SKIP, SKIP_BUSY, first, 0);
+        return 0;
+    }
+    for (i = 0; i < NDP_PARAM_WORDS; i++)
+        p->param[i] = 0;
+    for (i = 0; i < n; i++)
+        ndp_input_id(p->param, i, ids[i] ? ids[i] : ndp_id(words[i]), words[i]);
+    p->param[NDP_P_OUT] = drv_fw_buf_addr(out);
+    p->param[NDP_P_N] = n;
+    for (i = 0; i < 3; i++)
+        p->param[NDP_P_K + i] = p->k[i];
+    for (i = 0; i < 4; i++)
+        q16[NDP_P_RECT16 + i] = p->rect[i];
+    for (i = 0; i < 19; i++)
+        p->rec[i] = 0;
+    p->rec[0] = (u32)drv_tramp_ndp_done;
+    p->rec[1] = (u32)p;
+    p->rec[2] = (u32)p->param;
+    rc = drv_fw_nd_merge(p->rec);
+    ndp_task(p, EV_SUBMIT, n, out, first << 16 | rc);
+    if (rc)
+        return 0;
+    p->posted++;
+    return 1;
+}
+
+/* Light entries first..first+n-1 into buffer out */
+static int ndp_job(volatile ndp_t *p, u32 first, u32 n, u32 out)
+{
+    u16 ids[NDP_FULL];
+    u8 words[NDP_FULL];
+    u32 i;
+
+    for (i = 0; i < n; i++) {
+        ids[i] = 0;
+        words[i] = first + i;
+    }
+    return ndp_job_ids(p, n, ids, words, out);
+}
+
+/* group: our jobs ended (callbacks counted) within NDP_WAIT_MS; 1 all ended */
+static int ndp_wait(volatile ndp_t *p)
+{
+    u32 t = drv_ticks();
+
+    while (p->ended != p->posted && drv_ticks_since(t) < NDP_WAIT_MS * 1000u)
+        drv_sleep(1);
+    ndp_task(p, EV_WAIT, p->ended == p->posted, 0, drv_ticks_since(t));
+    return p->ended == p->posted;
+}
+
+/* takeover */
+static void item_set(volatile ndp_item *d, u32 id, const volatile u16 *w, u32 own, u32 n)
+{
+    u32 k;
+
+    d->id = id;
+    for (k = 0; k < 4; k++)
+        d->w[k] = w[k];
+    d->own = own;
+    d->n = n;
+}
+
+static void item_copy(volatile ndp_item *d, const volatile ndp_item *s)
+{
+    item_set(d, s->id, s->w, s->own, s->n);
+}
+
+static void item_release(volatile ndp_t *p, const volatile ndp_item *it)
+{
+    if (it->own) {
+        drv_fw_buf_release(it->id);
+        p->freed++;
+    }
+}
+
+/* Our job of n items into buffer out (the words of the last light request). 1 posted */
+static int ndp_post(volatile ndp_t *p, const volatile ndp_item *in, u32 n, u32 out)
+{
+    volatile u16 *q16 = (volatile u16 *)p->param;
+    u32 i, k, rc;
+
+    if (!p->have || p->ended != p->posted || !n || n > NDP_FULL)
+        return 0;
+    for (i = 0; i < NDP_PARAM_WORDS; i++)
+        p->param[i] = 0;
+    for (i = 0; i < n; i++) {
+        p->param[3 * i] = drv_fw_buf_addr(in[i].id);
+        for (k = 0; k < 4; k++)
+            q16[6 * i + 2 + k] = in[i].w[k];
+    }
+    p->param[NDP_P_OUT] = drv_fw_buf_addr(out);
+    p->param[NDP_P_N] = n;
+    for (i = 0; i < 3; i++)
+        p->param[NDP_P_K + i] = p->k[i];
+    for (i = 0; i < 4; i++)
+        q16[NDP_P_RECT16 + i] = p->rect[i];
+    for (i = 0; i < 19; i++)
+        p->rec[i] = 0;
+    p->rec[0] = (u32)drv_tramp_ndp_done;
+    p->rec[1] = (u32)p;
+    p->rec[2] = (u32)p->param;
+    rc = drv_fw_nd_merge(p->rec);
+    ndp_task(p, EV_SUBMIT, n, out, (u32)in[0].id << 16 | rc);
+    if (rc)
+        return 0;
+    p->posted++;
+    return 1;
+}
+
+/* The job of jin[0..n-1] into a new buffer of the pool (frames: their sum). 1 running */
+static int ndp_start(volatile ndp_t *p, u32 n, u32 frames)
+{
+    u16 id;
+
+    if (drv_fw_buf_alloc(NDP_POOL, &id)) {
+        ndp_task(p, EV_NOALLOC, n, 0, drv_fw_buf_free(NDP_POOL));
+        return 0;
+    }
+    item_set(&p->jout, id, p->jin[0].w, 1, frames);
+    if (!ndp_post(p, p->jin, n, id)) {
+        drv_fw_buf_release(id);
+        p->bad = 1;
+        return 0;
+    }
+    p->busy = 1;
+    p->jn = n;
+    return 1;
+}
+
+static void list_drop(volatile ndp_item *l, volatile u32 *n, u32 at, u32 count)
+{
+    u32 i;
+
+    for (i = at; i + count < *n; i++)
+        item_copy(&l[i], &l[i + count]);
+    *n -= count;
+}
+
+/* Task (ISEQ): the ended job retired (its inputs given back, its output a result), then the next one started: two results
+ * of the same frames first, else the first NDP_TAKE_G frames waiting */
+static void ndp_pump(volatile ndp_t *p, u32 lag)
+{
+    u32 i, j;
+
+    if (p->busy) {
+        if (p->ended != p->posted)
+            return;
+        p->busy = 0;
+        if (p->failed) {                    /* ended, but no merge: its inputs and output back, the picture lost */
+            p->bad = 1;
+            for (i = 0; i < p->jn; i++)
+                item_release(p, &p->jin[i]);
+            item_release(p, &p->jout);
+            return;
+        }
+        for (i = 0; i < p->jn; i++)
+            item_release(p, &p->jin[i]);
+        if (p->nres < NDP_RES)
+            item_copy(&p->res[p->nres++], &p->jout);
+        else {
+            item_release(p, &p->jout);
+            p->bad = 1;
+        }
+        ndp_task(p, EV_RETIRE, p->jn, p->jout.id, drv_fw_buf_free(NDP_POOL));
+    }
+    if (p->bad)
+        return;
+    for (i = 0; i < p->nres; i++)
+        for (j = i + 1; j < p->nres; j++)
+            if (p->res[i].n == p->res[j].n) {
+                item_copy(&p->jin[0], &p->res[i]);
+                item_copy(&p->jin[1], &p->res[j]);
+                if (ndp_start(p, 2, p->res[i].n + p->res[j].n)) {
+                    list_drop(p->res, &p->nres, j, 1);
+                    list_drop(p->res, &p->nres, i, 1);
+                }
+                return;
+            }
+    if (p->npend >= NDP_TAKE_G + lag) {   /* the newest frames waiting: maybe not written yet */
+        for (i = 0; i < NDP_TAKE_G; i++)
+            item_copy(&p->jin[i], &p->pend[i]);
+        if (ndp_start(p, NDP_TAKE_G, NDP_TAKE_G))
+            list_drop(p->pend, &p->npend, 0, NDP_TAKE_G);
+    }
+}
+
+/* Every buffer of ours given back (not while a job of ours may still write); count. A posted job owns its inputs jin[0..jn)
+ * (out of the lists) and its output jout */
+static u32 ndp_give_back(volatile ndp_t *p)
+{
+    u32 i, n = p->freed;
+
+    if (p->busy && p->ended != p->posted) {
+        p->stuck = 1;
+        return 0;
+    }
+    if (p->busy) {
+        for (i = 0; i < p->jn; i++)
+            item_release(p, &p->jin[i]);
+        item_release(p, &p->jout);
+        p->busy = 0;
+    }
+    for (i = 0; i < p->npend; i++)
+        item_release(p, &p->pend[i]);
+    for (i = 0; i < p->nres; i++)
+        item_release(p, &p->res[i]);
+    p->npend = p->nres = 0;
+    return p->freed - n;
+}
+
+static u32 ndp_take_frame(volatile ndp_t *p, u32 idx, u32 id, u32 ctx)
+{
+    const volatile u16 *w = (const volatile u16 *)(ctx + NDP_CTX_WORDS);
+    u32 n;
+
+    if (!idx) {
+        if (p->take && (n = ndp_give_back(p)))       /* a composition before that never came to its request */
+            ndp_task(p, EV_LEFT, 0, 0, n);
+        p->take = p->have && !p->stuck;
+        p->bad = p->busy = 0;
+        p->npend = p->nres = p->freed = p->dropped = 0;
+        if (p->take) {                      /* the test: the variants by turns */
+            p->var = NDP_VAR_TREE;         /* a (works: the stopwatch test); b, c: p->tshots++ % 3; d, e: NDP_VAR_KEEP_CTX + p->tshots++ % 2 */
+            p->tshots++;
+            p->lag = 1;
+        }
+        ndp_task(p, EV_TAKE, p->take, id, p->stuck | p->lag << 8 | p->var << 16);
+        if (!p->take)
+            return 0;
+        item_set(&p->f0, id, w, 0, 1);
+        item_copy(&p->pend[p->npend++], &p->f0);
+        return 0;                           /* the firmware's own list: frame 0 alone */
+    }
+    if (!p->take)
+        return 0;
+    if (p->var >= NDP_VAR_KEEP_CTX) {      /* the firmware keeps it: only its words and buffer noted */
+        if (p->npend < NDP_PEND)
+            item_set(&p->pend[p->npend++], id, w, 0, 1);
+        return 0;
+    }
+    if (p->bad || p->npend >= NDP_PEND) {
+        drv_fw_buf_release(id);             /* the frame lost, its buffer back in the pool */
+        p->dropped++;
+        ndp_task(p, EV_DROP, idx, id, p->bad);
+    } else {
+        item_set(&p->pend[p->npend++], id, w, 1, 1);
+    }
+    if (p->var == NDP_VAR_TREE)
+        ndp_pump(p, p->lag);
+    return 1;
+}
+
+/* keep, at the firmware's light request q of 16: the words logged, our job of the 16 into a new buffer, copied into frame
+ * 1's, q changed to frame 1's twice */
+static void ndp_keep_end(volatile ndp_t *p, volatile u32 *q)
+{
+    volatile u16 *e;
+    u16 f1;
+    u32 i, k, entry = p->var == NDP_VAR_KEEP_ENTRY;
+
+    if (q[NDP_P_N] != NDP_FULL || *(volatile u16 *)NDP_COUNT != NDP_FULL || p->npend != NDP_FULL) {
+        ndp_task(p, EV_SKIP, SKIP_COUNT, q[NDP_P_N], p->npend);
+        return;
+    }
+    for (i = 0; i < NDP_FULL; i++) {
+        e = (volatile u16 *)(NDP_ENTRY + 10 * i);
+        ndp_task(p, EV_WORDS, i, p->pend[i].id, p->pend[i].w[0] | (u32)p->pend[i].w[1] << 16);
+        ndp_task(p, EV_WORDS, i | 0x80, p->pend[i].w[2], p->pend[i].w[3]);
+        ndp_task(p, EV_WORDS, i | 0x40, e[0], e[1] | (u32)e[2] << 16);
+        ndp_task(p, EV_WORDS, i | 0xc0, e[3], e[4]);
+        item_copy(&p->jin[i], &p->pend[i]);
+        if (entry) {
+            p->jin[i].id = e[0];
+            for (k = 0; k < 4; k++)
+                p->jin[i].w[k] = e[1 + k];
+        }
+    }
+    p->npend = 0;
+    if (!ndp_start(p, NDP_FULL, NDP_FULL))
+        goto keep;
+    if (!ndp_wait(p))
+        return;                             /* stuck: its output never given back */
+    p->busy = 0;
+    if (p->failed)
+        goto out;
+    f1 = ndp_id(1);
+    item_copy(&p->jin[0], &p->jout);
+    item_copy(&p->jin[1], &p->jout);
+    if (!ndp_post(p, p->jin, 2, f1))
+        goto out;
+    if (!ndp_wait(p))
+        return;
+    if (p->failed)
+        goto out;
+    item_release(p, &p->jout);
+    for (i = 0; i < NDP_P_OUT; i++)
+        q[i] = 0;
+    ndp_input_id(q, 0, f1, 1);
+    ndp_input_id(q, 1, f1, 1);
+    q[NDP_P_N] = 2;
+    ndp_task(p, EV_CHANGED, 2, f1, f1);
+    return;
+out:
+    item_release(p, &p->jout);
+keep:
+    ndp_task(p, EV_SKIP, SKIP_FAILED, p->posted, p->failed);
+}
+
+/* At the firmware's light request q (its list: frame 0 alone): ours finished into one picture, copied into frame 0's buffer,
+ * and q changed to that buffer twice */
+static void ndp_take_end(volatile ndp_t *p, volatile u32 *q)
+{
+    volatile ndp_item *f, *s;
+    volatile u16 *e;
+    u32 i, n, frames = 0, guard, hand = p->var != NDP_VAR_WHOLE_COPY;
+
+    p->take = 0;
+    if (p->var >= NDP_VAR_KEEP_CTX) {
+        ndp_keep_end(p, q);
+        return;
+    }
+    for (guard = 0; p->var == NDP_VAR_TREE && guard < 2 * NDP_PEND + NDP_RES; guard++) {
+        if (p->busy && !ndp_wait(p))
+            break;
+        ndp_pump(p, 0);                     /* the exposure over: every frame written */
+        if (!p->busy)
+            break;
+    }
+    if (p->busy || p->bad)
+        goto fail;
+    n = p->nres + p->npend;
+    if (!n || n > NDP_FULL)
+        goto fail;
+    if (n == 1) {
+        f = p->nres ? &p->res[0] : &p->pend[0];
+    } else {                                /* the rest into one (equal weights when all frames came in groups) */
+        for (i = 0; i < p->nres; i++)
+            item_copy(&p->jin[i], &p->res[i]);
+        for (i = 0; i < p->npend; i++)
+            item_copy(&p->jin[p->nres + i], &p->pend[i]);
+        for (i = 0; i < n; i++)
+            frames += p->jin[i].n;
+        if (!ndp_start(p, n, frames))
+            goto fail;
+        p->npend = p->nres = 0;             /* the job owns them now */
+        if (!ndp_wait(p) || p->failed)
+            goto fail;
+        p->busy = 0;
+        for (i = 0; i < n; i++)
+            item_release(p, &p->jin[i]);
+        item_copy(&p->res[p->nres++], &p->jout);
+        ndp_task(p, EV_RETIRE, n, p->jout.id, drv_fw_buf_free(NDP_POOL));
+        f = &p->res[0];
+    }
+    frames = f->n;
+    s = &p->f0;
+    if (hand && f->id != p->f0.id) {        /* the firmware's list: frame 0 and our result, both given back by it */
+        e = (volatile u16 *)(NDP_ENTRY + 10);
+        e[0] = f->id;
+        for (i = 0; i < 4; i++)
+            e[1 + i] = f->w[i];
+        *(volatile u16 *)NDP_COUNT = 2;
+        item_copy(&p->jout, f);             /* its own copy: the lists cleared below */
+        s = &p->jout;
+    } else if (f->id != p->f0.id) {         /* into frame 0's buffer, the one the firmware merges and gives back */
+        item_copy(&p->jin[0], f);
+        item_copy(&p->jin[1], f);
+        item_copy(&p->jout, &p->f0);        /* the output, the firmware's: f stays in its list until the job ended */
+        if (!ndp_post(p, p->jin, 2, p->f0.id))
+            goto fail;
+        p->busy = 1;
+        p->jn = 0;
+        if (!ndp_wait(p) || p->failed)
+            goto fail;
+        p->busy = 0;
+        item_release(p, f);
+    }
+    p->npend = p->nres = 0;
+    for (i = 0; i < NDP_P_OUT; i++)
+        q[i] = 0;
+    for (i = 0; i < 2; i++) {
+        q[3 * i] = drv_fw_buf_addr(s->id);
+        ((volatile u16 *)q)[6 * i + 2] = s->w[0];
+        ((volatile u16 *)q)[6 * i + 3] = s->w[1];
+        ((volatile u16 *)q)[6 * i + 4] = s->w[2];
+        ((volatile u16 *)q)[6 * i + 5] = s->w[3];
+    }
+    q[NDP_P_N] = 2;
+    ndp_task(p, EV_TAKEN, frames, s->id, p->frames | (s != &p->f0) << 16);
+    return;
+fail:
+    n = ndp_give_back(p);
+    ndp_task(p, EV_SKIP, p->stuck ? SKIP_STUCK : SKIP_TAKE, n, p->bad);
+}
+
+u32 drv_ndp_frame(u32 type, u32 id, u32 ctx)
+{
+    volatile ndp_t *p = ndp;
+    u32 idx;
+
+    if (!p || drv_cpu())
+        return 0;
+    if (!type) {
+        if (!*(volatile u16 *)NDP_COUNT) {  /* a new composition */
+            p->dark = p->posted = p->ended = p->failed = 0;
+            p->frames = 0;
+        }
+        idx = p->frames++;
+    } else {
+        idx = p->dark++;
+    }
+    ndp_task(p, type ? EV_DARK : EV_LIGHT, idx, id, drv_fw_buf_free(NDP_POOL));
+    if (!type && ndp_mode == MODE_TAKE)
+        return ndp_take_frame(p, idx, id, ctx);
+    if (type || idx != NDP_MERGE_AT || p->posted)
+        return 0;
+    if (ndp_mode == MODE_MERGE)
+        ndp_job(p, 0, 2, *(volatile u16 *)NDP_OUT_ID);
+    else if (ndp_mode == MODE_CHAIN)
+        ndp_job(p, 0, NDP_GROUP, *(volatile u16 *)NDP_OUT_ID);
+    else if (ndp_mode == MODE_GROUP)
+        ndp_job(p, 0, NDP_GROUP, ndp_id(0));
+    return 0;
+}
+
+/* group, at the firmware's light request q of 16 inputs: the second group, then q changed to the two groups */
+static void ndp_group(volatile ndp_t *p, volatile u32 *q)
+{
+    u32 i;
+
+    if (q[NDP_P_N] != NDP_FULL || *(volatile u16 *)NDP_COUNT != NDP_FULL) {
+        ndp_task(p, EV_SKIP, SKIP_COUNT, q[NDP_P_N], 0);
+        return;
+    }
+    if (p->posted != 1) {                   /* the first group was not posted: the firmware's request as it is */
+        ndp_task(p, EV_SKIP, SKIP_NOTDONE, 0, 0);
+        return;
+    }
+    if (!ndp_wait(p) || p->failed)
+        goto keep;
+    if (!ndp_job(p, NDP_GROUP, NDP_GROUP, ndp_id(NDP_GROUP)))
+        goto keep;
+    if (!ndp_wait(p) || p->failed)
+        goto keep;
+    for (i = 0; i < NDP_P_OUT; i++)
+        q[i] = 0;
+    ndp_input(q, 0, 0);
+    ndp_input(q, 1, NDP_GROUP);
+    q[NDP_P_N] = 2;
+    ndp_task(p, EV_CHANGED, 2, ndp_id(0), ndp_id(NDP_GROUP));
+    return;
+keep:
+    /* frame 0's buffer may hold part of the first group's result already: the picture can be off, never the camera */
+    ndp_task(p, EV_SKIP, SKIP_FAILED, p->posted, p->failed);
+}
+
+/* chain, at the firmware's light request q of 16 inputs: no job's output among its inputs (see above) */
+static void ndp_chain(volatile ndp_t *p, volatile u32 *q)
+{
+    u16 out = *(volatile u16 *)NDP_OUT_ID, f0 = ndp_id(0), f1 = ndp_id(1);
+    u16 ids[2] = {out, f0};
+    u8 words[2] = {0, NDP_GROUP};
+    u32 i;
+
+    if (q[NDP_P_N] != NDP_FULL || *(volatile u16 *)NDP_COUNT != NDP_FULL) {
+        ndp_task(p, EV_SKIP, SKIP_COUNT, q[NDP_P_N], 0);
+        return;
+    }
+    if (p->posted != 1) {
+        ndp_task(p, EV_SKIP, SKIP_NOTDONE, 0, 0);
+        return;
+    }
+    if (!ndp_wait(p) || p->failed)
+        goto keep;
+    if (!ndp_job(p, NDP_GROUP, NDP_GROUP, f0) || !ndp_wait(p) || p->failed)
+        goto keep;
+    if (!ndp_job_ids(p, 2, ids, words, f1) || !ndp_wait(p) || p->failed)
+        goto keep;
+    for (i = 0; i < NDP_P_OUT; i++)
+        q[i] = 0;
+    ndp_input_id(q, 0, f1, 0);
+    ndp_input_id(q, 1, f1, 0);
+    q[NDP_P_N] = 2;
+    ndp_task(p, EV_CHANGED, 2, f1, f1);
+    return;
+keep:
+    /* the output and frame 0's buffer may hold our results: the picture can be off, never the camera */
+    ndp_task(p, EV_SKIP, SKIP_FAILED, p->posted, p->failed);
+}
+
+void drv_ndp_req(u32 req)
+{
+    volatile ndp_t *p = ndp;
+    volatile u32 *r = (volatile u32 *)req, *q;
+    volatile u16 *q16;
+    u32 i, light;
+
+    if (!p || drv_cpu() || !r || !r[2])
+        return;
+    q = (volatile u32 *)r[2];
+    q16 = (volatile u16 *)q;
+    light = r[0] == NDP_LIGHT_CB;
+    ndp_task(p, EV_REQ, !light, q[NDP_P_N], (u32)q);
+    if (!light)
+        return;
+    for (i = 0; i < 3; i++)
+        p->k[i] = q[NDP_P_K + i];
+    for (i = 0; i < 4; i++)
+        p->rect[i] = q16[NDP_P_RECT16 + i];
+    p->req[0] = q[0];
+    p->req[1] = q[1];
+    p->req[2] = q[2];
+    p->req[3] = q[3];
+    p->req[4] = q[NDP_P_OUT];
+    p->req[5] = q[NDP_P_N];
+    p->have = 1;
+    if (ndp_mode == MODE_GROUP)
+        ndp_group(p, q);
+    else if (ndp_mode == MODE_CHAIN)
+        ndp_chain(p, q);
+    else if (ndp_mode == MODE_TAKE && p->take)
+        ndp_take_end(p, q);
+}
+
+void drv_ndp_fwdone(u32 result, u32 dark)
+{
+    if (ndp && !drv_cpu())
+        ndp_put(ndp->iev, &ndp->niev, NDP_IEV, EV_FWDONE, dark, 0, result);
+}
+
+/* Any CPU, any task: the pointer is set once before the hooks, so a CPU that does not see it yet only misses the record;
+ * two CPUs at once may write the same entry */
+void drv_ndp_alloc(u32 pool, u32 caller)
+{
+    volatile ndp_t *p = ndp;
+
+    if (p && (pool & 0xff00) == NDP_POOL)
+        ndp_put(p->aev, &p->naev, NDP_AEV, EV_ALLOC, drv_cpu(), pool, caller);
+}
+
+void drv_ndp_done(u32 result)
+{
+    volatile ndp_t *p = ndp;
+
+    if (!p || drv_cpu())
+        return;
+    if (result)
+        p->failed++;
+    p->ended++;
+    ndp_put(p->iev, &p->niev, NDP_IEV, EV_DONE, 0, 0, result);
+}
+
+static const char *const ndp_mode_names[] = {"off", "log", "merge", "group", "chain", "takeover"};
+
+/* mode 1 log, 2 merge, 3 group, 4 chain, 5 takeover: the hooks in, once (0, or as drv_nd_install: 1 unexpected bytes, 2; -1 no memory or bad
+ * mode) */
+int drv_nd_probe(u32 mode)
+{
+    static const u8 frame[5] = {0x93, 0x86, 0x83, 0x9a, 0x00};
+    static const u8 req[5] = {0x93, 0x0c, 0x00, 0x42, 0x04};
+    static const u8 done[5] = {0xcf, 0xe0, 0xf8, 0xfe, 0xb0};
+    static const u8 alloc[5] = {0x43, 0x18, 0xfc, 0xcf, 0x02};
+    volatile ndp_t *p;
+    u32 i;
+    int rc;
+
+    if (ndp)
+        return 0;
+    if (mode < MODE_LOG || mode > MODE_TAKE)
+        return -1;
+    p = mem_alloc(sizeof(ndp_t));
+    if (!p)
+        return -1;
+    for (i = 0; i < sizeof(ndp_t) / 4; i++)
+        ((volatile u32 *)p)[i] = 0;
+    ndp_mode = mode;
+    ndp = p;                                /* before the hooks: they look at it */
+    rc = drv_code_jump(NDP_LDONE_SITE, done, (void *)drv_tramp_ndp_ldone);
+    if (!rc)
+        rc = drv_code_jump(NDP_DDONE_SITE, done, (void *)drv_tramp_ndp_ddone);
+    if (!rc)
+        rc = drv_code_jump(NDP_REQ_SITE, req, (void *)drv_tramp_ndp_req);
+    if (!rc)
+        rc = drv_code_jump(NDP_FRAME_SITE, frame, (void *)drv_tramp_ndp_frame);
+    if (!rc)
+        rc = drv_code_jump(NDP_ALLOC_SITE, alloc, (void *)drv_tramp_ndp_alloc);
+    if (rc)
+        return rc == 1 ? 1 : 2;             /* those in stay: they only record */
+    log_printf(OMK_LOG_INFO, "live nd probe: %s, data %08x", ndp_mode_names[mode], (u32)p);
+    return 0;
+}
+
+static const char *const ndp_skips[] = {"?", "no light request seen yet (take another shot)", "our previous job not ended",
+                                        "the first group was not posted", "a job of ours failed or did not end: the "
+                                        "firmware's request as it was", "not a composition of 16",
+                                        "takeover failed: our buffers given back, the request as it was (the picture "
+                                        "wrong)", "a job of ours never ended: no takeover again until the camera restarts"};
+
+static void ndp_line(const volatile ndp_ev *e, u32 t0)
+{
+    u32 us = (e->t - t0) & DRV_TICKS_MASK, ms = us / 1000, f = us % 1000;
+
+    switch (e->kind) {
+    case EV_LIGHT:
+    case EV_DARK:
+        log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms %s %u, buffer %04x, pool %04x free %u", ms, f,
+                   e->kind == EV_LIGHT ? "light" : "dark", e->a, e->b, NDP_POOL, e->c);
+        break;
+    case EV_TAKE:
+        log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms takeover %s (frame 0 in buffer %04x), variant %s", ms, f,
+                   e->a ? "on" : e->c & 0xff ? "off: a job of ours never ended" : "off: no light request seen yet (take "
+                   "another shot)", e->b, !e->a ? "-" : e->c >> 16 == NDP_VAR_TREE ? "a (groups of 4 as frames come in, "
+                   "handed)" : e->c >> 16 == NDP_VAR_WHOLE_COPY ? "b (one job at the end, copied into frame 0)" :
+                   e->c >> 16 == NDP_VAR_WHOLE_HAND ? "c (one job at the end, handed)" : e->c >> 16 == NDP_VAR_KEEP_CTX ?
+                   "d (no frame taken; one job at the end, the words read at each frame's hook)" :
+                   "e (no frame taken; one job at the end, the words from the firmware's list)");
+        break;
+    case EV_WORDS:
+        if (!(e->a & 0x80))
+            log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms frame %u %s: buffer %04x, words %04x %04x", ms, f,
+                       e->a & 0x3f, e->a & 0x40 ? "list " : "hook ", e->b, e->c & 0xffff, e->c >> 16);
+        else
+            log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms frame %u %s: words %04x %04x", ms, f, e->a & 0x3f,
+                       e->a & 0x40 ? "list " : "hook ", e->b, e->c);
+        break;
+    case EV_RETIRE:
+        log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms ours retired: %u inputs given back, result in %04x, pool free %u",
+                   ms, f, e->a, e->b, e->c);
+        break;
+    case EV_NOALLOC:
+        log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms no buffer for our job of %u (pool free %u): later", ms, f, e->a,
+                   e->c);
+        break;
+    case EV_DROP:
+        log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms frame %u (buffer %04x) dropped: %s", ms, f, e->a, e->b,
+                   e->c ? "a failure before" : "our list full");
+        break;
+    case EV_LEFT:
+        log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms %u buffers of the composition before given back", ms, f, e->c);
+        break;
+    case EV_TAKEN:
+        log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms the firmware's request changed: our merge of %u of %u frames, "
+                   "from buffer %04x (%s)", ms, f, e->a, e->c & 0xffff, e->b, e->c >> 16 ?
+                   "its list's 2nd entry, count 2" : "frame 0's, count 1");
+        break;
+    case EV_ALLOC:
+        log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms allocation from %04x by %08x (CPU %u)", ms, f, e->b, e->c,
+                   e->a);
+        break;
+    case EV_REQ:
+        log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms request (%s), %u inputs, parameters %08x", ms, f,
+                   e->a ? "dark" : "light", e->b, e->c);
+        break;
+    case EV_SUBMIT:
+        log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms ours: %u inputs (the first buffer %04x) into buffer %04x, post %x",
+                   ms, f, e->a, e->c >> 16, e->b, e->c & 0xffff);
+        break;
+    case EV_SKIP:
+        log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms ours skipped (%u %x): %s", ms, f, e->b, e->c,
+                   ndp_skips[e->a < sizeof(ndp_skips) / sizeof(ndp_skips[0]) ? e->a : 0]);
+        break;
+    case EV_WAIT:
+        log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms waited %u us for our jobs: %s", ms, f, e->c,
+                   e->a ? "ended" : "NOT ended");
+        break;
+    case EV_CHANGED:
+        log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms the firmware's request changed: %u inputs, buffers %04x and "
+                   "%04x", ms, f, e->a, e->b, e->c);
+        break;
+    default:
+        log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms %s%s, result %x", ms, f,
+                   e->kind == EV_FWDONE ? "done" : "ours done", e->kind == EV_FWDONE ? (e->a ? " (dark)" : " (light)") : "",
+                   e->c);
+    }
+}
+
+/* Core loop: once the camera has been quiet a while after a composition, its events to the log, in time order */
+void drv_nd_probe_service(void)
+{
+    volatile ndp_t *p = ndp;
+    const volatile ndp_ev *list[3], *e, *best;
+    u32 n[3], at[3] = {0, 0, 0}, t0 = 0, quiet, k, b, first = 1;
+
+    if (!p || (!p->ntev && !p->niev && !p->naev))
+        return;
+    quiet = drv_ticks_since(p->last);
+    if (quiet < NDP_QUIET_US || (!p->niev && quiet < NDP_WAIT_US))
+        return;
+    list[0] = p->tev;
+    list[1] = p->iev;
+    list[2] = p->aev;
+    n[0] = p->ntev < NDP_TEV ? p->ntev : NDP_TEV;
+    n[1] = p->niev < NDP_IEV ? p->niev : NDP_IEV;
+    n[2] = p->naev < NDP_AEV ? p->naev : NDP_AEV;
+    for (k = 0; k < 3; k++)                 /* the earliest event: the start */
+        if (n[k] && (first || ((list[k][0].t - t0) & DRV_TICKS_MASK) > DRV_TICKS_MASK / 2)) {
+            t0 = list[k][0].t;
+            first = 0;
+        }
+    p->shots++;
+    log_printf(OMK_LOG_INFO, "live nd probe: composition %u (%s), from %u us: %u task events, %u end callbacks, %u "
+               "allocations from %04x%s", p->shots, ndp_mode_names[ndp_mode], t0, p->ntev, p->niev, p->naev, NDP_POOL,
+               p->ntev > NDP_TEV || p->niev > NDP_IEV || p->naev > NDP_AEV ? " (not all kept)" : "");
+    for (;;) {
+        best = 0;
+        b = 0;
+        for (k = 0; k < 3; k++) {
+            if (at[k] >= n[k])
+                continue;
+            e = &list[k][at[k]];
+            if (!best || ((e->t - t0) & DRV_TICKS_MASK) < ((best->t - t0) & DRV_TICKS_MASK)) {
+                best = e;
+                b = k;
+            }
+        }
+        if (!best)
+            break;
+        at[b]++;
+        ndp_line(best, t0);
+    }
+    if (p->have)
+        log_printf(OMK_LOG_INFO, "live nd probe: last light request: input 0 %08x %08x %08x, input 1 %08x, output %08x, %u "
+                   "inputs, words %x %x %x, %u %u %u %u", p->req[0], p->req[1], p->req[2], p->req[3], p->req[4],
+                   p->req[5], p->k[0], p->k[1], p->k[2], p->rect[0], p->rect[1], p->rect[2], p->rect[3]);
+    p->ntev = p->niev = p->naev = 0;
+}

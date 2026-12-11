@@ -112,6 +112,18 @@ nd_slow_back = 0x6023bcc9;              /* the Live ND slowest frame 0x6023bcc4 
 nd_slow_store = 0x6023bce7;             /* its movhu d0,(4,a1); retf [],0 */
 nd_total_back = 0x6023c8ca;             /* frame -> total after its lookup: mov (0xa26ffa10),d1 */
 nd_frame_back = 0x6023c94a;             /* total -> frame after its lookup: mov (0xa26ffa10),d1 */
+/* the Live ND probe, nddrv.c ([LIVEND] probe): the ISEQ composition and its job 11 */
+ndp_frame_back = 0x6067c8ce;            /* a frame in 0x6067c8c9, past mov a0,a3; mov d1,d2; mov d0,d3; mov 0,a2 */
+ndp_req_back = 0x6067ceef;              /* job 11's request 0x6067ceea, past mov a0,a3; clr d3; clr d0; mov d0,(4,sp) */
+ndp_ldone_back = 0x6067cdab;            /* the light end callback 0x6067cda6, past movm [d2,d3,a2],(sp); add -80,sp */
+ndp_ddone_back = 0x6067ce4a;            /* the dark one 0x6067ce45, the same */
+f_buf_addr = 0x60412932;                /* d0 a buffer id -> d0 its address */
+f_nd_merge = 0x6032cb7e;                /* job 11: a0 the record -> d0 (u16) */
+ndp_alloc_back = 0x604125ba;            /* the allocation 0x604125b2 past mov a0,(24,sp); mov 39682,d3 */
+f_buf_free = 0x60412c0d;                /* d0 a pool -> d0 its free buffers */
+f_buf_alloc = 0x604125b2;               /* d0 a pool, a0 where the id goes (u16) -> d0 (u16) 0 */
+f_buf_release = 0x6041271e;             /* d0 a buffer id: a reference given back -> d0 (u16) */
+ndp_frame_ret = 0x6067c9ef;             /* the frame's function 0x6067c8c9: its ret [d2,d3,a2,a3],36 */
 /* the look's grain, graindrv.c: S and A */
 grain_sel_back = 0x603ecda8;            /* the selector 0x603ecda1 past mov a0,a2; inc4 a2; mov (a2),a1; movbu (16,a1),d0 */
 grain_set_back = 0x6036fc79;            /* past mov (a2),a0; mov (24,a0),a0 at 0x6036fc74 */

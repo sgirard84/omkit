@@ -2042,3 +2042,172 @@ nd_frame_get:
 	add	d1,d1
 	movhu	(d1,a0),d2
 	jmp	nd_frame_back
+
+# ---------------------------------------------------------------------------------------------------------------
+# Live ND probe (nddrv.c, [LIVEND] probe): the capture's composition seen from the ISEQ task (CPU 0) and the image
+# engine's end callbacks (interrupts of the CPU that posted). Every hook calls C with all registers and the flags kept,
+# then runs the bytes it displaced.
+	.global	_drv_tramp_ndp_frame, _drv_tramp_ndp_req, _drv_tramp_ndp_ldone, _drv_tramp_ndp_ddone, _drv_tramp_ndp_done
+	.global	_drv_fw_buf_addr, _drv_fw_nd_merge
+
+	.macro	NDP_CALL fn
+	movm	[d2,d3,a2,a3,other],(sp)
+	mov	psw,d2
+	add	-4,sp
+	mov	d2,(sp)
+	add	-32,sp
+	call	\fn,[],0
+	add	32,sp
+	mov	(sp),d2
+	add	4,sp
+	mov	d2,psw
+	movm	(sp),[d2,d3,a2,a3,other]
+	.endm
+
+# 0x6067c8c9, a frame into the composition: d0 0 light / 1 dark, d1 its buffer id, a0 the ISEQ's context ->
+# drv_ndp_frame(type, id, context): 0 the firmware adds the frame, 1 taken (the function returns 0, success, at once)
+_drv_tramp_ndp_frame:
+	movm	[d2,d3,a2,a3,other],(sp)
+	mov	psw,d2
+	add	-4,sp
+	mov	d2,(sp)
+	add	-32,sp
+	mov	a0,(12,sp)
+	call	_drv_ndp_frame,[],0
+	cmp	0,d0
+	bne	ndp_frame_taken
+	add	32,sp
+	mov	(sp),d2
+	add	4,sp
+	mov	d2,psw
+	movm	(sp),[d2,d3,a2,a3,other]
+	.byte	0x93,0x86,0x83,0x9a,0x00	# displaced: mov a0,a3; mov d1,d2; mov d0,d3; mov 0,a2
+	jmp	ndp_frame_back
+ndp_frame_taken:
+	add	32,sp
+	mov	(sp),d2
+	add	4,sp
+	mov	d2,psw
+	movm	(sp),[d2,d3,a2,a3,other]
+	clr	d0
+	jmp	ndp_frame_ret			# its ret [d2,d3,a2,a3],36
+
+# 0x6067ceea, the composition's request of job 11: a0 the request {callback, context, parameters} -> drv_ndp_req
+_drv_tramp_ndp_req:
+	movm	[d2,d3,a2,a3,other],(sp)
+	mov	psw,d2
+	add	-4,sp
+	mov	d2,(sp)
+	add	-32,sp
+	mov	a0,d0
+	call	_drv_ndp_req,[],0
+	add	32,sp
+	mov	(sp),d2
+	add	4,sp
+	mov	d2,psw
+	movm	(sp),[d2,d3,a2,a3,other]
+	.byte	0x93,0x0c,0x00,0x42,0x04	# displaced: mov a0,a3; clr d3; clr d0; mov d0,(4,sp)
+	jmp	ndp_req_back
+
+# 0x6067cda6 / 0x6067ce45, the firmware's end callbacks of job 11 (light, dark): d0 the result -> drv_ndp_fwdone(result, 0/1)
+_drv_tramp_ndp_ldone:
+	movm	[d2,d3,a2,a3,other],(sp)
+	mov	psw,d2
+	add	-4,sp
+	mov	d2,(sp)
+	add	-32,sp
+	clr	d1
+	call	_drv_ndp_fwdone,[],0
+	add	32,sp
+	mov	(sp),d2
+	add	4,sp
+	mov	d2,psw
+	movm	(sp),[d2,d3,a2,a3,other]
+	.byte	0xcf,0xe0,0xf8,0xfe,0xb0	# displaced: movm [d2,d3,a2],(sp); add -80,sp
+	jmp	ndp_ldone_back
+
+_drv_tramp_ndp_ddone:
+	movm	[d2,d3,a2,a3,other],(sp)
+	mov	psw,d2
+	add	-4,sp
+	mov	d2,(sp)
+	add	-32,sp
+	mov	1,d1
+	call	_drv_ndp_fwdone,[],0
+	add	32,sp
+	mov	(sp),d2
+	add	4,sp
+	mov	d2,psw
+	movm	(sp),[d2,d3,a2,a3,other]
+	.byte	0xcf,0xe0,0xf8,0xfe,0xb0	# displaced: movm [d2,d3,a2],(sp); add -80,sp
+	jmp	ndp_ddone_back
+
+# The end callback of the probe's own job 11 (as _drv_tramp_dsp_done): a0 the context, d0 the result -> drv_ndp_done
+_drv_tramp_ndp_done:
+	movm	[d2,d3,a2,a3],(sp)
+	add	-16,sp
+	call	_drv_ndp_done,[],0
+	add	16,sp
+	ret	[d2,d3,a2,a3],16
+
+# 0x60412932: d0 a buffer id -> d0 its address
+_drv_fw_buf_addr:
+	add	-4,sp
+	call	f_buf_addr,[d2,d3,a2,a3],44
+	add	4,sp
+	rets
+
+# 0x6032cb7e, job 11 (the capture's ND composition) to the image engine, slot 16: d0 the record (19 words) -> d0 (u16) 0,
+# or the firmware's refusal
+_drv_fw_nd_merge:
+	mov	d0,a0
+	add	-4,sp
+	call	f_nd_merge,[a2],12
+	add	4,sp
+	exthu	d0
+	rets
+
+# 0x604125b2, the buffer manager's allocation (call: d0 the pool, a0 where the id goes): -> drv_ndp_alloc(pool, caller)
+	.global	_drv_tramp_ndp_alloc, _drv_fw_buf_free
+_drv_tramp_ndp_alloc:
+	movm	[d2,d3,a2,a3,other],(sp)
+	mov	psw,d2
+	add	-4,sp
+	mov	d2,(sp)
+	add	-32,sp
+	mov	mdr,d1
+	call	_drv_ndp_alloc,[],0
+	add	32,sp
+	mov	(sp),d2
+	add	4,sp
+	mov	d2,psw
+	movm	(sp),[d2,d3,a2,a3,other]
+	.byte	0x43,0x18			# displaced: mov a0,(24,sp)
+	.byte	0xfc,0xcf,0x02,0x9b,0x00,0x00	# mov 39682,d3 (its first 3 bytes in the jump's place)
+	jmp	ndp_alloc_back
+
+# 0x604125b2: d0 a pool, d1 where its id goes (u16) -> d0 (u16) 0, or the manager's refusal
+	.global	_drv_fw_buf_alloc, _drv_fw_buf_release
+_drv_fw_buf_alloc:
+	mov	d1,a0
+	add	-4,sp
+	call	f_buf_alloc,[d2,d3,a2,a3],52
+	add	4,sp
+	exthu	d0
+	rets
+
+# 0x6041271e: d0 a buffer id, one reference given back (the composition's release at its end) -> d0 (u16) 0, or a refusal
+_drv_fw_buf_release:
+	add	-4,sp
+	call	f_buf_release,[],4
+	add	4,sp
+	exthu	d0
+	rets
+
+# 0x60412c0d: d0 a pool -> d0 its free buffers
+_drv_fw_buf_free:
+	add	-4,sp
+	call	f_buf_free,[d2,d3,a2,a3],48
+	add	4,sp
+	exthu	d0
+	rets

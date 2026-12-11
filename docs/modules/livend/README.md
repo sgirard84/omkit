@@ -57,6 +57,7 @@ Section `[LIVEND]` in `OMKIT.INI`:
 | Key | Default | Effect |
 |---|---|---|
 | `max` | `64` | the highest step: `64` adds ND32 and ND64, `32` adds ND32 only |
+| `probe` | `off` | for testing only. `log` writes each Live ND shot's frames and the camera's merge, with their times, to `CORE.LOG`. `merge` does the same, and from the second shot on, it also merges frames 1 and 2 once during the shot, as the 9th frame comes in. `group` (ND16 shots of 16 frames) merges the shot in two levels: frames 1–8 during the shot, frames 9–16 at the end, then the camera merges those two results instead of the 16 frames. `chain` does the same in a way that never writes a merge's result over one of its own frames. `takeover` makes the whole merge itself, 4 frames at a time, and gives each frame's buffer back to the camera once merged, so that ND32 and ND64 keep all their frames; it starts from the second shot after you turn the camera on. In `merge`, `group`, `chain` and `takeover`, a shot may come out different or fail. |
 
 ## 4. Before you remove the card
 

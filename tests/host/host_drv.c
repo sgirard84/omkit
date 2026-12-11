@@ -1309,6 +1309,20 @@ int drv_nd_service(void)
     return 1;
 }
 
+u32 host_nd_probe;
+
+int drv_nd_probe(u32 mode)
+{
+    if (mode < 1 || mode > 5)
+        return -1;
+    host_nd_probe = mode;
+    return 0;
+}
+
+void drv_nd_probe_service(void)
+{
+}
+
 void drv_nd_state(u32 *max, u32 *number, u32 *put)
 {
     *max = host_nd_max;
