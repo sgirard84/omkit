@@ -6,6 +6,14 @@ and OMKit uses [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Live ND32 and Live ND64 (new module LIVEND, experimental).** The module adds ND32 (5 EV) and ND64 (6 EV) to the
+  camera's Live ND, in three places: the ND Number popup, the CP Button Settings, and the exposure. Core gives modules
+  these steps through API 22 (`nd_steps`). The module is not in the card bundle and has not run on a camera
+  yet. Choose ND16 or less before you start the camera without the OMKit card
+  ([docs/modules/livend/README.md](https://github.com/necrostaz/omkit/blob/main/docs/modules/livend/README.md)).
+
 ### Fixed
 
 - **Contrast of the colour and monochrome profiles.** The contrast slider (-2..+2) of a profile had no effect: OMKit

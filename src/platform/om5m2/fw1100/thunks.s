@@ -1899,3 +1899,36 @@ _drv_lens_open:
 	beq	1f
 	jmp	lens_open_back			# cmp 5029,d0 and on
 1:	jmp	lens_open_editor		# clr d0: +84 = 0
+
+# Live ND beyond ND16 (nddrv.c): the exposure module's step selector at 0x6023c858, in place of cmp 3,d0; beq 0x6023c869;
+# cmp 4,d0. d0 the ND number (struct +29, (53,sp)), d2 a stop's steps (3, 2, 1: the EV step 1/3, 1/2, 1), (84,sp) where
+# the steps go. 3 and 4 to the stock cases (1 and 2 never get here), 5 and 6: number x d2 steps as the stock cases give
+# them (4: d2 << 2), the rest to the stock error path (log 2319, 0 steps) with d0 unchanged. Only d1 and a0 more, which
+# the stock cases spend too (ret [d2,d3,a2,a3],80 after them)
+	.global	_drv_tramp_nd
+_drv_tramp_nd:
+	cmp	3,d0
+	beq	nd_three_j
+	cmp	4,d0
+	beq	nd_four_j
+	cmp	5,d0
+	bcs	nd_bad_j
+	cmp	6,d0
+	bhi	nd_bad_j
+	extb	d2
+	clr	d1
+	mov	d0,a0
+nd_mul:
+	add	d2,d1
+	add	-1,a0
+	cmp	0,a0
+	bne	nd_mul
+	mov	(84,sp),a0
+	movbu	d1,(a0)
+	jmp	nd_done
+nd_three_j:
+	jmp	nd_three
+nd_four_j:
+	jmp	nd_four
+nd_bad_j:
+	jmp	nd_bad

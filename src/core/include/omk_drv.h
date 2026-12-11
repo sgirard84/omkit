@@ -207,6 +207,15 @@ int drv_look_grain(u32 entry, s32 tile, u32 level);
 int drv_look_lens_types(const char *const *names, u32 count);
 int drv_look_lens(u32 entry, u32 type, u32 variant);
 int drv_look_lens_labels(void);
+/* Live ND beyond the camera's own steps (API 22, core/nd.c; platform nddrv.c). drv_nd_supported: the highest step the
+ * platform can give (6 - ND64), 0 - none. drv_nd_install: steps up to max in the menus, the CP button and the exposure, once
+ * (0; 1 - unexpected values in place, nothing changed; 2 - the jump could not go in; -1 bad max). drv_nd_service: core
+ * loop, puts back what the firmware's unpacking of its GUI data took (1 - put back). drv_nd_state: the highest step
+ * installed (0 - none), the ND number now, the times put back. Core task */
+int drv_nd_supported(void);
+int drv_nd_install(u32 max);
+int drv_nd_service(void);
+void drv_nd_state(u32 *max, u32 *number, u32 *put);
 /* The look's optics rows (API 20, platform pictprof.c): drv_look_optics - entry's strengths (OMK_OPTICS_ROWS of
  * 0..OMK_OPTICS_MAX) to show; another entry than the UI shows: dropped (0). 0, -1 bad, -2 the rows are not available
  * (not installed on this firmware). Core task */
