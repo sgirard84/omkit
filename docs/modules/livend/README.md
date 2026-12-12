@@ -5,9 +5,10 @@ Computational Modes, Live ND Shooting): **ND32 (5 EV)** and **ND64 (6 EV)**, abo
 camera's firmware already has their names and settings; LIVEND makes them selectable and gives the exposure their
 steps.
 
-> **Status: experimental.** ND32 and ND64 were used on a camera with the 0.4.0 test release: the menus, the CP button
-> and the exposure work. The ND32 and ND64 signs of the CP button's strip and of the shooting screen came after that test
-> and were checked in the emulator only. The limit of 4 s (ND32) and 8 s (ND64) works on the camera: the aperture stops there.
+> **Status: experimental.** ND32 and ND64 were used on a camera with the 0.4.0 test releases: the menus, the CP button
+> and the exposure work, and OMKit's merge kept every frame: ND32 at 4 s, 15 s and 60 s (32 of 32), ND64 at 60 s
+> (64 of 64), in S and M, JPEG and RAW, with a change of white balance between shots. The ND32 and ND64 signs of the CP
+> button's strip and of the shooting screen came after the first test and were checked in the emulator only.
 
 ## 1. Getting started
 
@@ -35,17 +36,23 @@ On a card put together by hand:
 | Custom Menu, **CP Button Settings** | two more rows, **Live ND Shooting: ND32 (5EV)** and **ND64 (6EV)**, to put these steps in the CP button's cycle |
 | the CP button's strip (hold the CP button and turn a dial) | the cells **ND32** and **ND64** after ND16 |
 | the shooting screen with Live ND On | the sign **ND32** or **ND64** in front of **-LV** |
-| shooting with Live ND On | the exposure takes 5 or 6 EV for ND32 or ND64; the camera combines 32 or 64 frames |
-| the shutter speed at ND32 or ND64 | **4 s at the longest with ND32, 8 s with ND64** (ND2 to ND16 keep 60 s) |
+| shooting with Live ND On | the exposure takes 5 or 6 EV for ND32 or ND64; OMKit merges all 32 or 64 frames into the picture |
+| the shutter speed at ND32 or ND64 | **60 s at the longest**, as ND2 to ND16 (frames of 2 s at ND32, 1 s at ND64, as the OM-3 has) |
 
-**Why ND32 and ND64 stop at 4 s and 8 s.** Each of the 32 or 64 frames may last 1/8 s at most. With longer frames
-the OM-5 Mark II fails at the end of the shot, when it writes the picture: on the camera ND32 at 4 s worked and at 5 s
-failed, ND64 at 8 s worked and at 10 s failed, with noise reduction on or off. ND16 at 60 s (16 frames of 3.75 s) works.
-The OM-3, which has ND64 of its own, converts the shutter speeds the same way, but its image processor has twice the
-Live ND buffers (6, the OM-5 Mark II 3). So LIVEND holds the frames at 1/8 s: the slowest speed the camera offers at ND32
-is 4 s and at ND64 8 s, as 60 s is at ND16: in A mode the aperture stops where the shutter speed reaches the limit,
-and a longer speed set before is shot at that limit. (The OM-3 gives ND32 frames of 2 s and ND64 frames of 1 s, 60 s in
-all; the OM-5 Mark II firmware gives every step above ND8 the frames of ND16, 4 s.)
+**How ND32 and ND64 keep every frame.** Live ND takes many short frames and merges them into one picture. The camera
+holds every frame in memory until the end of the shot, and its memory holds 16: on its own it would lose every frame
+past the 16th, and an ND32 or ND64 picture would show only the first half or quarter of the exposure. So at ND32 and
+ND64 OMKit merges the frames itself while they come in, 4 at a time, and gives their memory back to the camera; at the
+end it hands the camera one picture of all the frames, which the camera finishes as usual (noise reduction, the RAW,
+the JPEG). OMKit makes the merge with the same settings as the camera would (white balance, highlight levels).
+
+**ND2 to ND16 are the camera's own.** At ND16 and below OMKit takes no part in the shot: the camera merges its frames
+as it always has.
+
+**When OMKit cannot merge.** Should OMKit's merge fail during a shot, it gives the camera's memory back and the camera
+finishes the shot; that picture comes out wrong (it holds the first frame alone), the camera keeps working. Should one
+of OMKit's merges never end, OMKit leaves every later shot to the camera until you turn it off and on: then ND32 and
+ND64 stop at 4 s and 8 s again (see `merge = off` below). The log (`CORE.LOG`) has a line for every ND32 and ND64 shot.
 
 The names in the menus are the camera's own, in every language. The camera has no picture for the signs ND32 and ND64:
 LIVEND puts them together when the camera starts, from the camera's own pictures of ND2 to ND16, in the same font.
@@ -57,7 +64,8 @@ Section `[LIVEND]` in `OMKIT.INI`:
 | Key | Default | Effect |
 |---|---|---|
 | `max` | `64` | the highest step: `64` adds ND32 and ND64, `32` adds ND32 only |
-| `probe` | `off` | for testing only. `log` writes each Live ND shot's frames and the camera's merge, with their times, to `CORE.LOG`. `merge` does the same, and from the second shot on, it also merges frames 1 and 2 once during the shot, as the 9th frame comes in. `group` (ND16 shots of 16 frames) merges the shot in two levels: frames 1–8 during the shot, frames 9–16 at the end, then the camera merges those two results instead of the 16 frames. `chain` does the same in a way that never writes a merge's result over one of its own frames. `takeover` makes the whole merge itself, 4 frames at a time, and gives each frame's buffer back to the camera once merged, so that ND32 and ND64 keep all their frames; it starts from the second shot after you turn the camera on. In `merge`, `group`, `chain` and `takeover`, a shot may come out different or fail. |
+| `merge` | `on` | `on`: OMKit merges every frame of ND32 and ND64, and their shutter speed goes to 60 s. `off`: the camera merges them itself, which keeps only the first 16 frames, and ND32 and ND64 stop at 4 s and 8 s (with longer frames the camera fails to write the shot). |
+| `log` | `off` | `on` writes every step of each Live ND shot (its frames, OMKit's merges, with their times) to `CORE.LOG`, for a bug report. |
 
 ## 4. Before you remove the card
 
@@ -75,7 +83,6 @@ These points need a test on a camera:
 
 - the image at ND32 and ND64 over many shots: the OM-5 Mark II has 3 frame buffers for Live ND where the OM-1 and the
   OM-3 have 6;
-- what the camera shows at ND32 and ND64 when a longer shutter speed was set before;
 - the live view simulation (Live ND Shooting, LV Simulation) at ND32 and ND64;
 - the EXIF data of the shots;
 - the signs ND32 and ND64 of the CP button's strip and of the shooting screen, on the camera.

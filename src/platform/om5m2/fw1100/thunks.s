@@ -1940,8 +1940,12 @@ nd_bad_j:
 # (20,sp) the ND steps, (21,sp) the table's last index, (22,sp) the index of the Tv given. Both then look the result up with
 # mov (16,sp),a0; extbu d1; add d1,d1; movhu (d1,a0),d2 (6 bytes; d1 the result's index), in place of which these jump.
 # ND_EIGHTH: a0 the table -> d0 the index of 1/8 s (768) when the steps are more than 4 EV (ND32, ND64; a step is
-# table[4] - table[3]: 86, 128 or 256), else 0. d1, d2 change; a1 keeps the result's index meanwhile
+# table[4] - table[3]: 86, 128 or 256) and the limit is on (drv_nd_long 0: nddrv.c's merge not in), else 0. d1, d2
+# change; a1 keeps the result's index meanwhile
 	.macro	ND_EIGHTH
+	mov	(_drv_nd_long+0x40000000),d0
+	cmp	0,d0
+	bne	nd_none\@
 	movhu	(8,a0),d2
 	exth	d2
 	movhu	(6,a0),d0
@@ -1978,21 +1982,36 @@ nd_found\@:
 
 # The exposure's slowest frame Tv for Live ND, 0x6023bcc4 (rule 26 of the Tv limit table 0x6058aa88, request 7745 on):
 # by the ND number (29,a0): 1 -> 32 s, 2 -> 16 s, 3 -> 8 s, any other -> 4 s (ND16: 60 s in all; the aperture stops
-# there), written to (4,a1), retf. The OM-3 has 5 -> 2 s and 6 -> 1 s; here 5 and 6 get 1/8 s (ND32 4 s, ND64 8 s in
-# all), the others go to the stock cases (cmp 1,d0 and on, flags as left here). Only d0, as the original
+# there), written to (4,a1), retf. The OM-3 has 5 -> 2 s and 6 -> 1 s (60 s in all, as ND16); here 5 and 6 get those
+# while nddrv.c's merge is in (drv_nd_long 1), else 1/8 s (ND32 4 s, ND64 8 s in all: past 16 frames longer than that
+# the camera's own merge fails); the others go to the stock cases (cmp 1,d0 and on, flags as left here). Only d0, as
+# the original
 const_nd_eighth = 768
+const_nd_two = -256				# 2 s
 	.global	_drv_tramp_nd_slow
 _drv_tramp_nd_slow:
 	movbu	(29,a0),d0
 	cmp	5,d0
-	bcs	nd_slow_stock
+	beq	nd_slow_five
 	cmp	6,d0
-	bhi	nd_slow_stock
-	mov	const_nd_eighth,d0
-	jmp	nd_slow_store			# movhu d0,(4,a1); retf [],0
-nd_slow_stock:
+	beq	nd_slow_six
 	cmp	1,d0
 	jmp	nd_slow_back			# beq 0x6023bcd5 and on
+nd_slow_five:
+	mov	(_drv_nd_long+0x40000000),d0
+	cmp	0,d0
+	beq	nd_slow_eighth
+	mov	const_nd_two,d0
+	jmp	nd_slow_store			# movhu d0,(4,a1); retf [],0
+nd_slow_six:
+	mov	(_drv_nd_long+0x40000000),d0
+	cmp	0,d0
+	beq	nd_slow_eighth
+	clr	d0				# 1 s
+	jmp	nd_slow_store
+nd_slow_eighth:
+	mov	const_nd_eighth,d0
+	jmp	nd_slow_store
 
 # 0x6023c8c4 in frame -> total: a frame longer than 1/8 s gives the total of 1/8 s frames (the index of 1/8 s less the steps,
 # never below 3 as 1/8 s is at index 12 or more and the steps at most 18, 12, 6)
@@ -2044,7 +2063,7 @@ nd_frame_get:
 	jmp	nd_frame_back
 
 # ---------------------------------------------------------------------------------------------------------------
-# Live ND probe (nddrv.c, [LIVEND] probe): the capture's composition seen from the ISEQ task (CPU 0) and the image
+# Live ND merge (nddrv.c, [LIVEND] merge): the capture's composition seen from the ISEQ task (CPU 0) and the image
 # engine's end callbacks (interrupts of the CPU that posted). Every hook calls C with all registers and the flags kept,
 # then runs the bytes it displaced.
 	.global	_drv_tramp_ndp_frame, _drv_tramp_ndp_req, _drv_tramp_ndp_ldone, _drv_tramp_ndp_ddone, _drv_tramp_ndp_done
@@ -2142,7 +2161,7 @@ _drv_tramp_ndp_ddone:
 	.byte	0xcf,0xe0,0xf8,0xfe,0xb0	# displaced: movm [d2,d3,a2],(sp); add -80,sp
 	jmp	ndp_ddone_back
 
-# The end callback of the probe's own job 11 (as _drv_tramp_dsp_done): a0 the context, d0 the result -> drv_ndp_done
+# The end callback of the merge's own job 11 (as _drv_tramp_dsp_done): a0 the context, d0 the result -> drv_ndp_done
 _drv_tramp_ndp_done:
 	movm	[d2,d3,a2,a3],(sp)
 	add	-16,sp

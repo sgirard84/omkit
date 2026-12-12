@@ -1309,17 +1309,17 @@ int drv_nd_service(void)
     return 1;
 }
 
-u32 host_nd_probe;
+u32 host_nd_merge;                          /* 0 - not in; 1 + log */
 
-int drv_nd_probe(u32 mode)
+int drv_nd_merge(u32 log)
 {
-    if (mode < 1 || mode > 5)
+    if (!host_nd_max)
         return -1;
-    host_nd_probe = mode;
+    host_nd_merge = 1 + log;
     return 0;
 }
 
-void drv_nd_probe_service(void)
+void drv_nd_merge_service(void)
 {
 }
 

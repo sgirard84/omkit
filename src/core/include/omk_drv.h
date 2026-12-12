@@ -216,11 +216,11 @@ int drv_nd_supported(void);
 int drv_nd_install(u32 max);
 int drv_nd_service(void);
 void drv_nd_state(u32 *max, u32 *number, u32 *put);
-/* Live ND probe ([LIVEND] probe): mode 1 records the capture's composition, 2 also merges two frames during it, 3 makes
- * a composition of 16 in two levels, 4 the same without a job writing over its inputs, 5 takes the composition over
- * (0, or as drv_nd_install; -1 no memory or bad mode). drv_nd_probe_service: core loop, the record to the log once the camera is quiet */
-int drv_nd_probe(u32 mode);
-void drv_nd_probe_service(void);
+/* Every frame of the steps beyond the camera's own merged by OMKit ([LIVEND] merge), after drv_nd_install: log 1 writes
+ * every event of those shots to the log (0, or as drv_nd_install; -1 no memory or not installed). drv_nd_merge_service:
+ * core loop, each shot's summary (and events) to the log once the camera is quiet */
+int drv_nd_merge(u32 log);
+void drv_nd_merge_service(void);
 /* The look's optics rows (API 20, platform pictprof.c): drv_look_optics - entry's strengths (OMK_OPTICS_ROWS of
  * 0..OMK_OPTICS_MAX) to show; another entry than the UI shows: dropped (0). 0, -1 bad, -2 the rows are not available
  * (not installed on this firmware). Core task */

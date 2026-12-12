@@ -293,6 +293,7 @@ static int fake_init(void *entry, const omk_api *api, omk_mod *m)
     /* Live ND steps (API 22): the stock ones need nothing, more are installed once and kept, the platform's top caps */
     CHECK(api->nd_steps(m, 3) == OMK_ND_STOCK && !host_nd_installs);
     CHECK(api->nd_steps(m, 9) == 6 && host_nd_installs == 1 && host_nd_max == 6);
+    CHECK(host_nd_merge == 1);              /* the merge of every frame, by default, no log */
     CHECK(api->nd_steps(m, 5) == 6 && host_nd_installs == 1);
     api->log(m, OMK_LOG_INFO, "fake init, greeting %s", api->cfg_str(m, "greeting", "?"));
     CHECK(api->cfg_int(m, "number", 0) == 42);

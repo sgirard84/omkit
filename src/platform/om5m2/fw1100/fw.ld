@@ -112,7 +112,7 @@ nd_slow_back = 0x6023bcc9;              /* the Live ND slowest frame 0x6023bcc4 
 nd_slow_store = 0x6023bce7;             /* its movhu d0,(4,a1); retf [],0 */
 nd_total_back = 0x6023c8ca;             /* frame -> total after its lookup: mov (0xa26ffa10),d1 */
 nd_frame_back = 0x6023c94a;             /* total -> frame after its lookup: mov (0xa26ffa10),d1 */
-/* the Live ND probe, nddrv.c ([LIVEND] probe): the ISEQ composition and its job 11 */
+/* the Live ND merge, nddrv.c ([LIVEND] merge): the ISEQ composition and its job 11 */
 ndp_frame_back = 0x6067c8ce;            /* a frame in 0x6067c8c9, past mov a0,a3; mov d1,d2; mov d0,d3; mov 0,a2 */
 ndp_req_back = 0x6067ceef;              /* job 11's request 0x6067ceea, past mov a0,a3; clr d3; clr d0; mov d0,(4,sp) */
 ndp_ldone_back = 0x6067cdab;            /* the light end callback 0x6067cda6, past movm [d2,d3,a2],(sp); add -80,sp */

@@ -16,22 +16,23 @@ static struct {
     u32 max, last;
 } nd;
 
-/* [module] probe = off | log | merge | group | chain | takeover: platform nddrv.c, docs/modules/livend/README.md */
-static void probe_setup(omk_mod *m)
+/* [module] merge = on | off: every frame of the steps beyond the camera's own merged by OMKit (off: the camera's own
+ * merge, its first 16 frames, the frames held at 1/8 s); log = off | on: every event of those shots to the log. Platform
+ * nddrv.c, docs/modules/livend/README.md */
+static void merge_setup(omk_mod *m)
 {
-    const char *v = cfg_str(m->name, "probe", "off");
-    u32 mode = str_ieq(v, "log") ? 1 : str_ieq(v, "merge") ? 2 : str_ieq(v, "group") ? 3 : str_ieq(v, "chain") ? 4 :
-               str_ieq(v, "takeover") ? 5 : 0;
-    int rc;
+    int on = cfg_bool(m->name, "merge", 1), log = cfg_bool(m->name, "log", 0), rc;
 
-    if (!mode) {
-        if (!str_ieq(v, "off"))
-            log_printf(OMK_LOG_WARN, "live nd: probe = %s: off, log, merge, group, chain or takeover, taking off", v);
+    if (cfg_str(m->name, "probe", 0))
+        log_printf(OMK_LOG_WARN, "live nd: probe is gone: merge = on (the default) and log = on take its place");
+    if (!on) {
+        log_printf(OMK_LOG_INFO, "live nd: merge = off: the camera's own merge (16 frames), frames of 1/8 s at most");
         return;
     }
-    rc = drv_nd_probe(mode);
+    rc = drv_nd_merge(log ? 1 : 0);
     if (rc)
-        log_printf(OMK_LOG_WARN, "live nd: probe not installed (%d)", rc);
+        log_printf(OMK_LOG_WARN, "live nd: merge not installed (%d): the camera's own (16 frames), frames of 1/8 s at most",
+                   rc);
 }
 
 int nd_steps(omk_mod *m, u32 max)
@@ -58,7 +59,7 @@ int nd_steps(omk_mod *m, u32 max)
     }
     nd.owner = m;
     nd.max = max;
-    probe_setup(m);
+    merge_setup(m);
     return max;
 }
 
@@ -72,7 +73,7 @@ void nd_service(u32 now)
     u32 max, number, put;
 
     if (nd.max)
-        drv_nd_probe_service();
+        drv_nd_merge_service();
     if (!nd.max || now - nd.last < CHECK_MS)
         return;
     nd.last = now;
