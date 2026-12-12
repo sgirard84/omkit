@@ -121,6 +121,7 @@ f_buf_addr = 0x60412932;                /* d0 a buffer id -> d0 its address */
 f_nd_merge = 0x6032cb7e;                /* job 11: a0 the record -> d0 (u16) */
 ndp_alloc_back = 0x604125ba;            /* the allocation 0x604125b2 past mov a0,(24,sp); mov 39682,d3 */
 f_buf_free = 0x60412c0d;                /* d0 a pool -> d0 its free buffers */
+f_nd_limit = 0x605a4671;                /* a0 the block of the clip level -> d0 (u16) 0, the level at +18 */
 f_buf_alloc = 0x604125b2;               /* d0 a pool, a0 where the id goes (u16) -> d0 (u16) 0 */
 f_buf_release = 0x6041271e;             /* d0 a buffer id: a reference given back -> d0 (u16) */
 ndp_frame_ret = 0x6067c9ef;             /* the frame's function 0x6067c8c9: its ret [d2,d3,a2,a3],36 */

@@ -512,8 +512,11 @@ void drv_nd_state(u32 *m, u32 *number, u32 *put)
  *    phone instead (the seconds digit shows the span merged) every variant matches the firmware's own composition, and
  *    variant a (NDP_VAR_TREE, now on every shot) merges 32 of 32 frames at ND32 4 s and 64 of 64 at ND64 8 s, the pool
  *    never below 4 free, the picture covering the whole exposure (the firmware's own: 16 frames, the first 2 s).
- *    Left: the first shot after power-on (no light request seen yet for the words), counts not a power of two (weights),
- *    the 4 s / 8 s cap.
+ *    The parameters' words no longer come from a light request before (none after power-on, and the white balance of the
+ *    shot before): made at frame 1 the way the merge handler makes them (ndp_limits). The white balance words (0x6068574c's
+ *    block) and the context's level word are in by frame 1, not at frame 0; 0x605a4671 then gives the firmware's own level.
+ *    Ours matched the firmware's exactly, the first shot after power-on included and after a white balance change.
+ *    Left: counts not a power of two (weights), the 4 s / 8 s cap.
  * Everything the hooks touch is in arena memory (uncached); they do nothing off CPU 0, but for the allocation's record */
 #define NDP_FRAME_SITE 0x6067c8c9u
 #define NDP_REQ_SITE 0x6067ceeau
@@ -543,6 +546,10 @@ void drv_nd_state(u32 *m, u32 *number, u32 *put)
 #define NDP_P_N 99
 #define NDP_P_K 100
 #define NDP_P_RECT16 206                    /* u16 */
+#define NDP_WB 0xa27403ccu                  /* 0x6068574c's: +50, +52, +54, +56 the white balance words the clip levels use */
+#define NDP_CTX_LEVEL 6708                  /* the ISEQ context's word of the clip level's block (<< 2) */
+#define NDP_HCTX 0xa273f598u                /* the merge handler's context pointer (0x6067d6f8) */
+#define NDP_LEVEL 15350u                    /* the level (0x605a4671's) of every shot logged: green's clip level 3837 = it >> 2 */
 
 enum { MODE_LOG = 1, MODE_MERGE, MODE_GROUP, MODE_CHAIN, MODE_TAKE };
 /* takeover's variants, shot by shot: groups of 4 as the frames come in, the result handed to the firmware's list as its
@@ -552,7 +559,7 @@ enum { NDP_VAR_TREE, NDP_VAR_WHOLE_COPY, NDP_VAR_WHOLE_HAND, NDP_VAR_KEEP_CTX, N
  * with the four words of each frame read at its hook (ctx) or from the firmware's list (entry), both logged; the result
  * copied into frame 1's buffer and the request changed to it twice, as chain did) */
 enum { EV_LIGHT = 1, EV_DARK, EV_REQ, EV_SUBMIT, EV_SKIP, EV_WAIT, EV_CHANGED, EV_FWDONE, EV_DONE, EV_ALLOC, EV_TAKE, EV_RETIRE, EV_NOALLOC,
-       EV_DROP, EV_LEFT, EV_TAKEN, EV_WORDS };
+       EV_DROP, EV_LEFT, EV_TAKEN, EV_WORDS, EV_LIMITS, EV_WATCH };
 enum { SKIP_NOREQ = 1, SKIP_BUSY, SKIP_NOTDONE, SKIP_FAILED, SKIP_COUNT, SKIP_TAKE, SKIP_STUCK };
 
 typedef struct {
@@ -576,6 +583,11 @@ typedef struct {
     u32 posted, ended, failed;              /* our jobs in this composition: posted, ended (callbacks), not 0 among them */
     u32 k[3];                               /* +400..408 of the firmware's last light request */
     u16 rect[4];                            /* +412 */
+    u16 blk[10];                            /* the clip level's block (0x605a4671) */
+    u16 mine[4];                            /* +412 as we made them at frame 0 */
+    u16 seen[5];                            /* the watch: the white balance words and the context's +6708 last logged */
+    u32 wctx;                               /* the context of the last frame */
+    u32 lvl;                                /* the level of the firmware's last light request (its green << 2 | 2), 0 none */
     u32 req[8];                             /* that request: input 0 {address, x y, w h}, input 1's address, output, count */
     ndp_ev tev[NDP_TEV];                    /* the task's (ISEQ, CPU 0) */
     ndp_ev iev[NDP_IEV];                    /* the interrupts' (end callbacks) */
@@ -600,6 +612,7 @@ u32 drv_fw_buf_free(u32 pool);
 void drv_ndp_alloc(u32 pool, u32 caller);
 u32 drv_fw_buf_addr(u32 id);
 u32 drv_fw_nd_merge(volatile u32 *rec);
+u32 drv_fw_nd_limit(volatile u16 *blk);
 u32 drv_ndp_frame(u32 type, u32 id, u32 ctx);
 u32 drv_fw_buf_alloc(u32 pool, u16 *id);
 u32 drv_fw_buf_release(u32 id);
@@ -875,6 +888,73 @@ static u32 ndp_give_back(volatile ndp_t *p)
     return p->freed - n;
 }
 
+/* The parameters' words of a light composition the way the merge handler (0x6067c33a) makes them, so our jobs need no
+ * request of the firmware's before: +400..408 constants of the builder (0x6067c9f2); +412 the four clip levels, each
+ * (level * min(g1, g2) / gi) >> 2 with g the white balance words x2 and the level from 0x605a4671 (from them, the frame's
+ * four words and the context's +6708). 1 made */
+static u32 ndp_hctx(u32 ctx)                /* the merge handler's context (0x6067d6f8), else the frame's */
+{
+    u32 h = *(volatile u32 *)NDP_HCTX;
+
+    return h ? h : ctx;
+}
+
+static int ndp_limits(volatile ndp_t *p, u32 ctx)
+{
+    volatile u16 *wb = (volatile u16 *)(NDP_WB + 50), *w;
+    u32 g[4], m, x, i, rc, h = ndp_hctx(ctx), lw;
+
+    w = (volatile u16 *)(h + NDP_CTX_WORDS);
+    lw = *(volatile u16 *)(h + NDP_CTX_LEVEL);
+    for (i = 0; i < 4; i++)
+        g[i] = 2u * wb[i];                  /* +50, +52, +54, +56 */
+    p->blk[0] = g[0];
+    p->blk[1] = g[3];
+    p->blk[2] = g[1];
+    p->blk[3] = g[2];
+    for (i = 0; i < 4; i++)
+        p->blk[4 + i] = w[i];
+    p->blk[8] = lw << 2;
+    p->blk[9] = 0;
+    rc = lw ? drv_fw_nd_limit(p->blk) : 1;  /* the context's level word is in by frame 1 (0 at frame 0) */
+    ndp_task(p, EV_LIMITS, 4, rc, p->blk[9] | lw << 16);
+    if (!rc && p->blk[9])
+        x = p->blk[9];                      /* the firmware's own: what its merge handler will make */
+    else
+        x = p->lvl ? p->lvl : NDP_LEVEL;    /* the level of the firmware's last light request, else the one seen always */
+    ndp_task(p, EV_LIMITS, 5, x, g[0] | g[3] << 16);
+    if (!g[0] || !g[1] || !g[2] || !g[3])
+        return 0;
+    m = g[1] < g[2] ? g[1] : g[2];
+    for (i = 0; i < 4; i++)
+        p->mine[i] = p->rect[i] = (x * m / g[i]) >> 2;
+    p->k[0] = p->k[1] = 5240;
+    p->k[2] = 3912;
+    return 1;
+}
+
+/* The watch: when the inputs of the clip levels come during a shot (the white balance words at frame 0 were the shot
+ * before's, 0 after power-on; the level its default). Logged at frame 0 and at each change; at = 0x3f: the request */
+static void ndp_watch(volatile ndp_t *p, u32 at, u32 ctx)
+{
+    volatile u16 *wb = (volatile u16 *)(NDP_WB + 50);
+    u16 v[5];
+    u32 i, ch = !at;
+
+    for (i = 0; i < 4; i++)
+        v[i] = wb[i];
+    ctx = ndp_hctx(ctx);
+    v[4] = ctx ? *(volatile u16 *)(ctx + NDP_CTX_LEVEL) : 0;
+    for (i = 0; i < 5; i++) {
+        ch |= v[i] != p->seen[i];
+        p->seen[i] = v[i];
+    }
+    if (!ch)
+        return;
+    ndp_task(p, EV_WATCH, at, v[0], v[1] | (u32)v[2] << 16);
+    ndp_task(p, EV_WATCH, at | 0x40, v[3], v[4]);
+}
+
 static u32 ndp_take_frame(volatile ndp_t *p, u32 idx, u32 id, u32 ctx)
 {
     const volatile u16 *w = (const volatile u16 *)(ctx + NDP_CTX_WORDS);
@@ -883,7 +963,8 @@ static u32 ndp_take_frame(volatile ndp_t *p, u32 idx, u32 id, u32 ctx)
     if (!idx) {
         if (p->take && (n = ndp_give_back(p)))       /* a composition before that never came to its request */
             ndp_task(p, EV_LEFT, 0, 0, n);
-        p->take = p->have && !p->stuck;
+        p->take = !p->stuck;                /* the clip levels at frame 1: the white balance words come between */
+        p->have = p->take || p->have;
         p->bad = p->busy = 0;
         p->npend = p->nres = p->freed = p->dropped = 0;
         if (p->take) {                      /* the test: the variants by turns */
@@ -891,7 +972,7 @@ static u32 ndp_take_frame(volatile ndp_t *p, u32 idx, u32 id, u32 ctx)
             p->tshots++;
             p->lag = 1;
         }
-        ndp_task(p, EV_TAKE, p->take, id, p->stuck | p->lag << 8 | p->var << 16);
+        ndp_task(p, EV_TAKE, p->take, id, (p->stuck ? 1 : 2) | p->lag << 8 | p->var << 16);
         if (!p->take)
             return 0;
         item_set(&p->f0, id, w, 0, 1);
@@ -900,6 +981,12 @@ static u32 ndp_take_frame(volatile ndp_t *p, u32 idx, u32 id, u32 ctx)
     }
     if (!p->take)
         return 0;
+    if (idx == 1 && !ndp_limits(p, ctx)) { /* nothing taken yet: the firmware's composition from here, as without us */
+        p->take = 0;
+        p->npend = 0;
+        ndp_task(p, EV_TAKE, 0, id, 3);
+        return 0;
+    }
     if (p->var >= NDP_VAR_KEEP_CTX) {      /* the firmware keeps it: only its words and buffer noted */
         if (p->npend < NDP_PEND)
             item_set(&p->pend[p->npend++], id, w, 0, 1);
@@ -1077,6 +1164,10 @@ u32 drv_ndp_frame(u32 type, u32 id, u32 ctx)
         idx = p->dark++;
     }
     ndp_task(p, type ? EV_DARK : EV_LIGHT, idx, id, drv_fw_buf_free(NDP_POOL));
+    if (!type) {
+        p->wctx = ctx;
+        ndp_watch(p, idx < 0x3f ? idx : 0x3e, ctx);
+    }
     if (!type && ndp_mode == MODE_TAKE)
         return ndp_take_frame(p, idx, id, ctx);
     if (type || idx != NDP_MERGE_AT || p->posted)
@@ -1170,6 +1261,16 @@ void drv_ndp_req(u32 req)
     ndp_task(p, EV_REQ, !light, q[NDP_P_N], (u32)q);
     if (!light)
         return;
+    ndp_watch(p, 0x3f, p->wctx);
+    i = q16[NDP_P_RECT16 + 1] > q16[NDP_P_RECT16 + 2] ? q16[NDP_P_RECT16 + 1] : q16[NDP_P_RECT16 + 2];
+    if (i && i < 0x4000)                    /* the green of min(g1, g2): its level >> 2 */
+        p->lvl = i << 2 | 2;
+    if (ndp_mode == MODE_TAKE && p->take) { /* ours against the firmware's */
+        ndp_task(p, EV_LIMITS, 0, p->mine[0], p->mine[1] | (u32)p->mine[2] << 16);
+        ndp_task(p, EV_LIMITS, 1, p->mine[3], q[NDP_P_K] | q[NDP_P_K + 2] << 16);
+        ndp_task(p, EV_LIMITS, 2, q16[NDP_P_RECT16], q16[NDP_P_RECT16 + 1] | (u32)q16[NDP_P_RECT16 + 2] << 16);
+        ndp_task(p, EV_LIMITS, 3, q16[NDP_P_RECT16 + 3], q[NDP_P_K + 1]);
+    }
     for (i = 0; i < 3; i++)
         p->k[i] = q[NDP_P_K + i];
     for (i = 0; i < 4; i++)
@@ -1274,13 +1375,44 @@ static void ndp_line(const volatile ndp_ev *e, u32 t0)
                    e->kind == EV_LIGHT ? "light" : "dark", e->a, e->b, NDP_POOL, e->c);
         break;
     case EV_TAKE:
+        if (!e->a && (e->c & 0xff) == 3) {
+            log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms takeover off at frame 1 (buffer %04x): no white balance "
+                       "words, the firmware's composition from here", ms, f, e->b);
+            break;
+        }
         log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms takeover %s (frame 0 in buffer %04x), variant %s", ms, f,
-                   e->a ? "on" : e->c & 0xff ? "off: a job of ours never ended" : "off: no light request seen yet (take "
-                   "another shot)", e->b, !e->a ? "-" : e->c >> 16 == NDP_VAR_TREE ? "a (groups of 4 as frames come in, "
+                   e->a ? "on" : (e->c & 0xff) == 1 ? "off: a job of ours never ended" : "off: no clip levels", e->b, !e->a ? "-" : e->c >> 16 == NDP_VAR_TREE ? "a (groups of 4 as frames come in, "
                    "handed)" : e->c >> 16 == NDP_VAR_WHOLE_COPY ? "b (one job at the end, copied into frame 0)" :
                    e->c >> 16 == NDP_VAR_WHOLE_HAND ? "c (one job at the end, handed)" : e->c >> 16 == NDP_VAR_KEEP_CTX ?
                    "d (no frame taken; one job at the end, the words read at each frame's hook)" :
                    "e (no frame taken; one job at the end, the words from the firmware's list)");
+        break;
+    case EV_LIMITS:
+        if (e->a == 4)
+            log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms 0x605a4671's level %u (rc %u), the handler context's level "
+                       "word %u", ms, f, e->c & 0xffff, e->b, e->c >> 16);
+        else if (e->a == 5)
+            log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms our level %u, white balance words x2 red %u blue %u", ms,
+                       f, e->b, e->c & 0xffff, e->c >> 16);
+        else if (e->a == 0 || e->a == 2)
+            log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms clip levels %s: %u %u %u", ms, f, e->a ? "the firmware's" :
+                       "ours          ", e->b, e->c & 0xffff, e->c >> 16);
+        else if (e->a == 1)
+            log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms   ... and %u; the firmware's words %u, %u", ms, f, e->b,
+                       e->c & 0xffff, e->c >> 16);
+        else
+            log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms   ... and %u; %u", ms, f, e->b, e->c);
+        break;
+    case EV_WATCH:
+        if ((e->a & 0x7f) == 0x3f)
+            log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms watch at the request: white balance words %u %u %u", ms,
+                       f, e->b, e->c & 0xffff, e->c >> 16);
+        else if (!(e->a & 0x40))
+            log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms watch at frame %u: white balance words %u %u %u", ms, f,
+                       e->a & 0x3f, e->b, e->c & 0xffff, e->c >> 16);
+        else
+            log_printf(OMK_LOG_INFO, "live nd probe: %6u.%03u ms   ... and %u, the context's level word %u", ms, f, e->b,
+                       e->c);
         break;
     case EV_WORDS:
         if (!(e->a & 0x80))

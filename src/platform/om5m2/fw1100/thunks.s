@@ -2211,3 +2211,14 @@ _drv_fw_buf_free:
 	add	4,sp
 	exthu	d0
 	rets
+
+# 0x605a4671, the composition's clip level (the merge handler 0x6067c33a calls it so): d0 its block of 10 u16 {the 4 white
+# balance words x2 (0xa27403cc +50, +56, +52, +54), the frame's 4 words, ctx +6708 << 2, the result} -> d0 (u16) 0
+	.global	_drv_fw_nd_limit
+_drv_fw_nd_limit:
+	mov	d0,a0
+	add	-4,sp
+	call	f_nd_limit,[d2,d3,a2,a3],44
+	add	4,sp
+	exthu	d0
+	rets
