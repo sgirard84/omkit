@@ -6,6 +6,8 @@ and OMKit uses [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-11
+
 ### Added
 
 - **Live ND32 and Live ND64 (new module LIVEND, experimental).** The module adds ND32 (5 EV) and ND64 (6 EV) to the

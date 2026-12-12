@@ -5,7 +5,7 @@ Computational Modes, Live ND Shooting): **ND32 (5 EV)** and **ND64 (6 EV)**, abo
 camera's firmware already has their names and settings; LIVEND makes them selectable and gives the exposure their
 steps.
 
-> **Status: experimental.** ND32 and ND64 were used on a camera with the 0.4.0 test releases: the menus, the CP button
+> **Status: experimental.** ND32 and ND64 were used on a camera with test builds before this release: the menus, the CP button
 > and the exposure work, and OMKit's merge kept every frame: ND32 at 4 s, 15 s and 60 s (32 of 32), ND64 at 60 s
 > (64 of 64), in S and M, JPEG and RAW, with a change of white balance between shots. The ND32 and ND64 signs of the CP
 > button's strip and of the shooting screen came after the first test and were checked in the emulator only.
