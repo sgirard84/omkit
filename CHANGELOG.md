@@ -6,6 +6,17 @@ and OMKit uses [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Live GND2 and Live GND4 (new module LIVEGND, experimental).** While the module is on, the CP button's strip has GND 2 and
+  GND 4 after the Live ND steps (the OM-3's cells and texts, which the camera still has; the icons are made at run time
+  from the ND ones), in S and M, reached from a Live ND step (P and A planned). Their shots are Live ND shots of 2 or 4 frames, which OMKit merges, then brightens
+  the foreground's side of a line by 1 or 2 EV, with a soft, medium or hard transition, before the camera makes the JPEG
+  and the RAW. Live ND2 to ND64 stay as they are. The line's position and angle are set in `OMKIT.INI` for now; expose
+  at -1 EV (GND2) or -2 EV (GND4). Core gives modules the
+  service through API 23 (`nd_gnd`)
+  ([docs/modules/livegnd/README.md](https://github.com/necrostaz/omkit/blob/main/docs/modules/livegnd/README.md)).
+
 ## [0.3.1] - 2026-12-11
 
 ### Added

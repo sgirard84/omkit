@@ -328,6 +328,28 @@ A step above the camera's own is kept in the camera's settings and outlives the 
 popup shows an empty row for it and the camera shoots without ND. The module tells its users to choose ND16 or less
 before they take the card out ([modules/livend/README.md](modules/livend/README.md)).
 
+### 4.13c. Live GND (one owner)
+
+While a module has it on, the camera's CP strip has **GND2** and **GND4** (S and M, with the camera's Live ND on: reached from a Live ND step; P and A planned; the camera's Live ND2..ND64
+untouched), and `core` makes their shots: a Live ND shot of 2 or 4 frames, whose frames it merges
+(the mean: the light of one frame, 1/2 or 1/4 of the shutter time), then multiplies every code over the black by a gain
+before the camera makes the JPEG and the RAW: 1 on the line's dark side, 2 (GND2) or 4 (GND4) on its other side - the
+light of the whole time, the frames' sum - and 2^(s log2 N) across the transition. The setting, `omk_gnd`:
+
+| Field | Meaning |
+|---|---|
+| `u32 on` | 1 - GND2 and GND4 in the CP strip, their shots made; 0 - out of the strip |
+| `u32 position` | the line through the picture's centre, per mille (0..1000) of its height from the top |
+| `s32 angle` | the line turned clockwise, degrees (-36000..36000, brought to -179..180); at 0 the dark side is above |
+| `u32 width` | the transition, per mille (1..1000) of the picture's height |
+
+| Function | L | Meaning |
+|---|---|---|
+| `int nd_gnd(omk_mod *m, const omk_gnd *g)` | 23 | one module (the first to call), **at any time**: a later call moves the line, the next shot takes it. 0; -1 - bad; -2 - not on this firmware, or the firmware is not as expected; -3 - another module has the service |
+
+The camera meters Live ND for the frames' mean: a picture's foreground is right when it is exposed at -1 EV (GND2) or
+-2 EV (GND4); the module tells its users ([modules/livegnd/README.md](modules/livegnd/README.md)).
+
 ### 4.14. ISP colour tables (one owner)
 
 | Function | L | Meaning |

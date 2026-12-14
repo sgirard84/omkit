@@ -1323,6 +1323,28 @@ void drv_nd_merge_service(void)
 {
 }
 
+u32 host_gnd_on, host_gnd_pos, host_gnd_width, host_gnd_calls;
+s32 host_gnd_angle;
+
+int drv_nd_gnd(u32 on, u32 position, s32 angle, u32 width)
+{
+    host_gnd_on = on;
+    host_gnd_pos = position;
+    host_gnd_angle = angle;
+    host_gnd_width = width;
+    host_gnd_calls++;
+    return 0;
+}
+
+int drv_gnd_guard(void)
+{
+    return 0;
+}
+
+void drv_nd_gnd_service(void)
+{
+}
+
 void drv_nd_state(u32 *max, u32 *number, u32 *put)
 {
     *max = host_nd_max;

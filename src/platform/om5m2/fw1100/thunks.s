@@ -2062,6 +2062,84 @@ nd_frame_get:
 	movhu	(d1,a0),d2
 	jmp	nd_frame_back
 
+# Live GND's shot (nddrv.c): the exposure module (its provider 0x6023dabe: +28 Live ND on, +29 the number), the still
+# set-up and the shooting code's reader 0x602bbed5 take Live ND from properties 7745 (on) and 7761 (the ND number),
+# each through the property reader 0x6005faa9 (d0 the id, d1 a default, a0 0 or a handle -> d0; call ...,[d2,d3],12).
+# While drv_gnd_force is the GND number (1 GND2, 2 GND4), these four calls answer 7745 with 1 and 7761 with that number:
+# a Live ND shot of 2 or 4 frames; nothing else changes. The reader itself is not patched: every CPU runs it all the
+# time, and its jump going in (byte 0 last; CPUs 1 and 2 not stopped) made starts with LIVEGND crash. Each trampoline
+# replaces the call (or the moves before it) and makes the call itself; d1 is spent after it (scratch for the caller)
+	.global	_drv_tramp_gnd_a
+_drv_tramp_gnd_a:				# 0x6023dd18: call (7745, a0 0, d1 0) -> 0x6023dd1f
+	call	gnd_reader,[d2,d3],12
+	mov	(_drv_gnd_force+0x40000000),d1
+	cmp	0,d1
+	beq	gnd_a_out
+	mov	1,d0
+gnd_a_out:
+	jmp	gnd_a_back
+
+	.global	_drv_tramp_gnd_b
+_drv_tramp_gnd_b:				# 0x6023dd27: mov 7761,d0; mov 0,a0 (clr d1 and the call follow) -> 0x6023dd34
+	mov	7761,d0
+	mov	0,a0
+	clr	d1
+	call	gnd_reader,[d2,d3],12
+	mov	(_drv_gnd_force+0x40000000),d1
+	cmp	0,d1
+	beq	gnd_b_out
+	mov	d1,d0
+gnd_b_out:
+	jmp	gnd_b_back
+
+	.global	_drv_tramp_gnd_c
+_drv_tramp_gnd_c:				# 0x60467981: the still set-up's call (7745, a handle) -> 0x60467988
+	call	gnd_reader,[d2,d3],12
+	mov	(_drv_gnd_force+0x40000000),d1
+	cmp	0,d1
+	beq	gnd_c_out
+	mov	1,d0
+gnd_c_out:
+	jmp	gnd_c_back
+
+	.global	_drv_tramp_gnd_d
+_drv_tramp_gnd_d:				# 0x602bbf01: the shooting code's reader, its id in d3 (exthu) -> 0x602bbf08
+	call	gnd_reader,[d2,d3],12
+	mov	(_drv_gnd_force+0x40000000),d1
+	cmp	0,d1
+	beq	gnd_d_out
+	cmp	7745,d3
+	bne	gnd_d_num
+	mov	1,d0
+	jmp	gnd_d_back
+gnd_d_num:
+	cmp	7761,d3
+	bne	gnd_d_out
+	mov	d1,d0
+gnd_d_out:
+	jmp	gnd_d_back
+
+# Live GND's shot kind (nddrv.c, drv_gnd_guard, from core's start): the shooting-kind function (two entries, joined
+# at 0x602deb43) answers Live ND (1709, (40,sp)) with 11 and the camera's GND (2166, (28,sp)) with 37, a kind this
+# firmware keeps from the OM-3 but no longer shoots (the camera showed HDR, then crashed after the shot; 2166 stays on
+# after the CP strip leaves GND, and starts with it on froze). In place of mov (28,sp),a0; cmp 1,a0; bne at 0x602debb3:
+# while drv_gnd_force is set, GND is kind 11, the Live ND shot that the forced 7745 and 7761 describe; else GND is
+# passed over, as with 2166 off. d0 is the result on every path
+	.global	_drv_tramp_gnd_kind
+_drv_tramp_gnd_kind:
+	mov	(28,sp),a0
+	cmp	1,a0
+	bne	gnd_kind_h
+	mov	(_drv_gnd_force+0x40000000),d0
+	cmp	0,d0
+	bne	gnd_kind_nd
+	jmp	gnd_kind_next			# not ours: never kind 37
+gnd_kind_nd:
+	mov	11,d0
+	jmp	gnd_kind_ret
+gnd_kind_h:
+	jmp	gnd_kind_next
+
 # ---------------------------------------------------------------------------------------------------------------
 # Live ND merge (nddrv.c, [LIVEND] merge): the capture's composition seen from the ISEQ task (CPU 0) and the image
 # engine's end callbacks (interrupts of the CPU that posted). Every hook calls C with all registers and the flags kept,

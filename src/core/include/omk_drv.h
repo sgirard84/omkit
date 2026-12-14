@@ -221,6 +221,17 @@ void drv_nd_state(u32 *max, u32 *number, u32 *put);
  * core loop, each shot's summary (and events) to the log once the camera is quiet */
 int drv_nd_merge(u32 log);
 void drv_nd_merge_service(void);
+/* Live GND (API 23, core nd.c): on - GND2 and GND4 in the camera's CP strip, their shots made by OMKit (Live ND's frames
+ * merged, then a gain of 1 on the line's dark side to 2 or 4 on the other side); the line through the picture's centre at
+ * position per mille (0..1000) of its height from the top, turned by angle degrees clockwise (any; at 0 the dark side is
+ * above), its transition width per mille (1..1000) of the height. Again at any time: the next shot takes it. Core task.
+ * 0, or as drv_nd_install (-1 no memory). In P, A, S and M; the camera's Live ND2..ND64 untouched. drv_nd_gnd_service:
+ * core loop, keeps the shot in step with the camera's GND setting and the mode dial */
+int drv_nd_gnd(u32 on, u32 position, s32 angle, u32 width);
+void drv_nd_gnd_service(void);
+/* Core's start, whatever the modules: the camera's shot kind never its GND leftover (kind 37: a crash; the camera keeps
+ * its GND setting on after the CP strip leaves GND). 0, or nonzero - the firmware not as expected, nothing changed */
+int drv_gnd_guard(void);
 /* The look's optics rows (API 20, platform pictprof.c): drv_look_optics - entry's strengths (OMK_OPTICS_ROWS of
  * 0..OMK_OPTICS_MAX) to show; another entry than the UI shows: dropped (0). 0, -1 bad, -2 the rows are not available
  * (not installed on this firmware). Core task */

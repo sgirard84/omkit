@@ -382,6 +382,8 @@ void core_main(void)
         log_printf(OMK_LOG_WARN, "boot: no event flag for the core task, plain sleep");
     log_checkpoint("boot: installing power hooks");
     power_install();
+    if (drv_gnd_guard())                    /* before the camera's shooting screen: its GND leftover, kind 37, crashed */
+        log_printf(OMK_LOG_WARN, "boot: the GND guard could not go in: the firmware is not as expected");
     taskdump_setup(omk_ms());               /* before the modules: its buffer is taken from the arena first */
     dbg_start();                            /* its buffers too; the run before; the USB operations */
 #ifdef OMK_DEBUG

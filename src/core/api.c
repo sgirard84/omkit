@@ -369,6 +369,7 @@ static const omk_api api = {
     lens_list,
     look_lens,
     nd_steps,
+    nd_gnd,
 };
 
 const omk_api *omk_api_get(void)

@@ -6,6 +6,8 @@
 
 int nd_steps(struct omk_mod *m, u32 max);   /* API 22 */
 const char *nd_owner(void);                 /* the service's module, 0 - none */
+int nd_gnd(struct omk_mod *m, const omk_gnd *g); /* API 23 */
+const char *nd_gnd_owner(void);             /* Live GND's module, 0 - none */
 void nd_service(u32 now);                   /* core loop while running */
 
 #endif

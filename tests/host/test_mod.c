@@ -295,6 +295,22 @@ static int fake_init(void *entry, const omk_api *api, omk_mod *m)
     CHECK(api->nd_steps(m, 9) == 6 && host_nd_installs == 1 && host_nd_max == 6);
     CHECK(host_nd_merge == 1);              /* the merge of every frame, by default, no log */
     CHECK(api->nd_steps(m, 5) == 6 && host_nd_installs == 1);
+    /* Live GND (API 23): checked, the angle brought to -179..180, kept by the driver; a later call moves the line */
+    {
+        omk_gnd g = {1, 500, 370, 250};
+
+        CHECK(api->nd_gnd(m, &g) == 0 && host_gnd_on == 1 && host_gnd_pos == 500 && host_gnd_angle == 10 &&
+              host_gnd_width == 250);
+        g.angle = -190;
+        g.position = 300;
+        CHECK(api->nd_gnd(m, &g) == 0 && host_gnd_angle == 170 && host_gnd_pos == 300 && host_gnd_calls == 2);
+        g.width = 0;
+        CHECK(api->nd_gnd(m, &g) == -1 && host_gnd_calls == 2);
+        g.width = 250;
+        g.position = 1001;
+        CHECK(api->nd_gnd(m, &g) == -1 && host_gnd_calls == 2);
+        CHECK(api->nd_gnd(m, 0) == -1);
+    }
     api->log(m, OMK_LOG_INFO, "fake init, greeting %s", api->cfg_str(m, "greeting", "?"));
     CHECK(api->cfg_int(m, "number", 0) == 42);
     st = api->store_open(m, 64);

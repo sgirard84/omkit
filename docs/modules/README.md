@@ -10,4 +10,5 @@ The modules that come with OMKit. Each is a file `OMKIT\MODULES\NAME.OMM` on the
 | [FILMLOOK](filmlook/README.md) | 1.13 | yes, with 32 [presets](filmlook/presets.md) and 11 [grain tiles](filmlook/grain.md) | film looks in place of a stock picture mode: `.ISP` presets chosen with the dials, an editable tone curve, film grain, [Bloom and Halation](filmlook/optics.md) on the stills |
 | [CREATPRF](creatprf/README.md) | 1.6 | yes | three colour and three monochrome profiles in the picture mode screen, edited with the camera's own editor column |
 | [LIVEND](livend/README.md) | 1.0 | yes (experimental) | Live ND32 and Live ND64 in the camera's Live ND menu, the CP button's settings and the exposure |
+| [LIVEGND](livegnd/README.md) | 1.0 | yes (experimental) | Live GND2 and GND4 in the CP strip (S, M): a graduated ND of 1 or 2 EV, in the JPEG and the RAW |
 | [HELLO](hello/README.md) | 1.0 | no | the example module for developers: exercises the loader and the basic API |

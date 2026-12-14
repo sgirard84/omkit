@@ -38,6 +38,7 @@
 #include "omk_drv.h"
 #include "omk_core.h"
 #include "omk_log.h"
+#include "optprobe.h"
 
 #define UNCACHED DRV_UNCACHED
 #define REC_ND 0x6051485cu                  /* 1710's range record */
@@ -68,15 +69,44 @@ extern void drv_tramp_nd_frame(void);
 /* 1710's values 1..6 (bytes), 2228's (u16) with ND32 and ND64, the CP Button Settings list with their cells. Constants of
  * the core image: the settings server and the GUI only read them */
 static const u8 nd_values[ND_MAX] = {1, 2, 3, 4, 5, 6};
-static const u16 cp_values[2][12] = {{1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17}, {1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17}};
+/* 2228's values and the CP Button Settings cells by [ND32/ND64: 0 none, 1 ND32, 2 both][Live GND's GND2 and GND4: 0, 1].
+ * The values are the cells less 2210: 1, 2 the high res shots, 3..8 ND2..ND64, 9..13 GND2..GND32 (the OM-3's, which this
+ * firmware keeps: 2219..2223 MODE_CP_DISP_DIGITAL_GND_NUMBER_1..5_ONOFF; the strip's pictures 14121..14125 the stub),
+ * 14..17 focus stacking, HDR1, HDR2, multiple exposure. [0][0] is the stock list */
+#define CP_LIST 14
+static const u16 cp_values[3][2][CP_LIST] = {
+    {{1, 2, 3, 4, 5, 6, 14, 15, 16, 17}, {1, 2, 3, 4, 5, 6, 9, 10, 14, 15, 16, 17}},
+    {{1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17}, {1, 2, 3, 4, 5, 6, 7, 9, 10, 14, 15, 16, 17}},
+    {{1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17}}};
+static const u16 cp_list[3][2][CP_LIST] = {
+    {{2211, 2212, 2213, 2214, 2215, 2216, 2224, 2225, 2226, 2227},
+     {2211, 2212, 2213, 2214, 2215, 2216, 2219, 2220, 2224, 2225, 2226, 2227}},
+    {{2211, 2212, 2213, 2214, 2215, 2216, 2217, 2224, 2225, 2226, 2227},
+     {2211, 2212, 2213, 2214, 2215, 2216, 2217, 2219, 2220, 2224, 2225, 2226, 2227}},
+    {{2211, 2212, 2213, 2214, 2215, 2216, 2217, 2218, 2224, 2225, 2226, 2227},
+     {2211, 2212, 2213, 2214, 2215, 2216, 2217, 2218, 2219, 2220, 2224, 2225, 2226, 2227}}};
 #define CP_STOCK_VALUES 10
-static const u16 cp_list[2][12] = {{2211, 2212, 2213, 2214, 2215, 2216, 2217, 2224, 2225, 2226, 2227},
-                                   {2211, 2212, 2213, 2214, 2215, 2216, 2217, 2218, 2224, 2225, 2226, 2227}};
-static const u16 cp_stock[CP_STOCK_N] = {2211, 2212, 2213, 2214, 2215, 2216, 2224, 2225, 2226, 2227};
-static const u16 cp_stock_values[CP_STOCK_VALUES] = {1, 2, 3, 4, 5, 6, 14, 15, 16, 17};
+#define cp_stock (cp_list[0][0])
+#define cp_stock_values (cp_values[0][0])
 
 static u32 max;                             /* 5 or 6 once installed; 0 */
 static u32 puts;                            /* the CP entry put back */
+static u32 gnd_cp;                          /* Live GND's GND2 and GND4 in the CP lists (cp_apply) */
+
+static u32 cp_count(void)
+{
+    return CP_STOCK_VALUES + (max ? max - ND_STOCK_MAX : 0) + (gnd_cp ? 2 : 0);
+}
+
+static const u16 *cp_values_now(void)
+{
+    return cp_values[max ? max - ND_STOCK_MAX : 0][gnd_cp];
+}
+
+static const u16 *cp_list_now(void)
+{
+    return cp_list[max ? max - ND_STOCK_MAX : 0][gnd_cp];
+}
 
 static volatile u8 *mem8(u32 a)
 {
@@ -121,14 +151,65 @@ static int cp_entry_stock(void)
     return 1;
 }
 
+/* The entry points at one of our lists (put by cp_entry_put before the lists changed) */
+static int cp_entry_ours(void)
+{
+    volatile const u32 *e = (volatile const u32 *)CP_ENTRY;
+    u32 i, g;
+
+    if (e[0] != CP_SCREEN)
+        return 0;
+    for (i = 0; i < 3; i++)
+        for (g = 0; g < 2; g++)
+            if ((i || g) && e[1] == (u32)cp_list[i][g])
+                return 1;
+    return 0;
+}
+
 /* GUI task data, CPU 0 (the core task's CPU): an ordinary write */
 static void cp_entry_put(void)
 {
     volatile u32 *e = (volatile u32 *)CP_ENTRY;
 
     e[2] = 0;                               /* the count last: never a long count over the stock list */
-    e[1] = (u32)cp_list[max - 5];
-    e[2] = CP_STOCK_N + max - ND_STOCK_MAX;
+    e[1] = (u32)cp_list_now();
+    e[2] = cp_count();
+}
+
+/* 2228's record as the firmware has it, or as cp_apply left it */
+static int cp_rec_ok(void)
+{
+    volatile const u16 *c = mem16(STOCK_CP_VALUES);
+    u32 i, g, n;
+
+    if (*mem16(REC_CP) != ID_CP || *mem16(REC_CP + REC_ELEM) != 2)
+        return 0;
+    n = *mem16(REC_CP + REC_SIZE) / 2;
+    if (*mem32(REC_CP + REC_VALUES) == STOCK_CP_VALUES) {
+        if (n != CP_STOCK_VALUES)
+            return 0;
+        for (i = 0; i < CP_STOCK_VALUES; i++)
+            if (c[i] != cp_stock_values[i])
+                return 0;
+        return 1;
+    }
+    for (i = 0; i < 3; i++)
+        for (g = 0; g < 2; g++)
+            if ((i || g) && *mem32(REC_CP + REC_VALUES) == (u32)cp_values[i][g] &&
+                n == CP_STOCK_VALUES + i + 2 * g)
+                return 1;
+    return 0;
+}
+
+/* 2228's values and the CP Button Settings list as max and gnd_cp say (both checked by the caller with cp_rec_ok) */
+static void cp_apply(void)
+{
+    if (max || gnd_cp)
+        rec_put(REC_CP, cp_values_now(), cp_count(), 2);
+    else
+        rec_put(REC_CP, (const void *)STOCK_CP_VALUES, CP_STOCK_VALUES, 2);
+    if (cp_entry_stock() || cp_entry_ours())
+        cp_entry_put();
 }
 
 int drv_nd_supported(void)
@@ -144,7 +225,6 @@ int drv_nd_install(u32 m)
     static const u8 lookup[5] = {0x5c, 0x10, 0x15, 0xe5, 0xf4};
     static const u8 slow[5] = {0xf8, 0x40, 0x1d, 0xa0, 0x01};
     volatile const u8 *v = mem8(STOCK_ND_VALUES);
-    volatile const u16 *c = mem16(STOCK_CP_VALUES);
     u32 i;
     int rc;
 
@@ -152,14 +232,10 @@ int drv_nd_install(u32 m)
         return 0;
     if (m <= ND_STOCK_MAX || m > ND_MAX)
         return -1;
-    if (!rec_stock(REC_ND, ID_ND, STOCK_ND_VALUES, ND_STOCK_MAX, 1) ||
-        !rec_stock(REC_CP, ID_CP, STOCK_CP_VALUES, CP_STOCK_VALUES, 2))
-        return 1;
+    if (!rec_stock(REC_ND, ID_ND, STOCK_ND_VALUES, ND_STOCK_MAX, 1) || !cp_rec_ok())
+        return 1;                           /* 2228's: stock, or Live GND's (cp_apply) */
     for (i = 0; i < ND_STOCK_MAX; i++)
         if (v[i] != i + 1)
-            return 1;
-    for (i = 0; i < CP_STOCK_VALUES; i++)
-        if (c[i] != cp_stock_values[i])
             return 1;
     /* the frame limit first: alone it changes nothing (it acts on more than 4 EV of steps, which only the selector gives) */
     rc = drv_code_jump(SLOW_SITE, slow, (void *)drv_tramp_nd_slow);
@@ -173,9 +249,7 @@ int drv_nd_install(u32 m)
         return rc == 1 ? 1 : 2;
     max = m;
     rec_put(REC_ND, nd_values, m, 1);
-    rec_put(REC_CP, cp_values[m - 5], CP_STOCK_VALUES + m - ND_STOCK_MAX, 2);
-    if (cp_entry_stock())
-        cp_entry_put();
+    cp_apply();
     log_printf(OMK_LOG_INFO, "live nd: up to ND%u", 1u << m);
     return 0;
 }
@@ -199,35 +273,57 @@ int drv_nd_install(u32 m)
 #define LV_LIST 0x610eaaccu                 /* {u32 0xffff, 7, 7, picture} a choice, ND2.. */
 #define LV_CHOICE 16
 #define LV_STOCK_PIC 1                      /* ND32's and ND64's there: the stub */
-#define PICS 4
+#define PICS 6
+
+enum { OP_COPY, OP_MIRROR, OP_CLEAR, OP_FILL };
 
 typedef struct {
-    u16 pic;                                /* the source; 0 - clear the rectangle */
-    u8 sx0, sy0, sx1, sy1;                  /* its rectangle (the canvas's for a clear) */
-    u8 dx, dy;
+    u16 pic;                                /* the source (copy, mirror) */
+    u8 kind, ink;                           /* OP_*; the fill's palette index */
+    u8 sx0, sy0, sx1, sy1;                  /* its rectangle (the canvas's for a clear or a fill) */
+    u8 dx, dy;                              /* where its top left goes (mirror: its top right, the rows as they are) */
 } pic_op;
+
+enum { PG_ND32, PG_ND64, PG_GND };          /* who needs a picture: drv_nd_install's max 5 / 6, Live GND's strip cells */
 
 typedef struct {
     u16 number, w, h;
     u8 sign;                                /* 1 - the shooting screen's outline */
+    u8 group;                               /* PG_* */
     u8 nops;
     const pic_op *ops;
 } pic_def;
 
-static const pic_op strip64[] = {{9047, 0, 0, 79, 29, 0, 0}, {9047, 40, 31, 50, 52, 29, 31}, {9045, 35, 31, 46, 52, 43, 31}};
-static const pic_op strip32[] = {{9047, 0, 0, 79, 29, 0, 0}, {9046, 36, 31, 46, 52, 30, 31}, {9044, 35, 31, 44, 52, 44, 31},
-                                 {0, 30, 37, 33, 39, 0, 0},  {0, 30, 40, 32, 42, 0, 0},     {0, 30, 43, 34, 43, 0, 0},
-                                 {0, 30, 44, 33, 46, 0, 0}};
-static const pic_op sign64[] = {{8289, 2, 0, 30, 27, 0, 0}, {8289, 43, 0, 53, 27, 30, 0}, {8287, 42, 0, 52, 27, 43, 0}};
-static const pic_op sign32[] = {{8289, 0, 0, 30, 27, 0, 0}, {8288, 43, 0, 52, 27, 32, 0}, {8286, 44, 0, 53, 27, 44, 0},
-                                {0, 32, 8, 36, 10, 0, 0},   {0, 32, 11, 35, 11, 0, 0},   {0, 32, 12, 34, 14, 0, 0},
-                                {0, 32, 15, 36, 18, 0, 0}};
-/* ND32's first: with max 5 only those */
-static const pic_def pic_defs[PICS] = {{9048, 80, 60, 0, 7, strip32}, {8290, 56, 28, 1, 7, sign32},
-                                       {11396, 80, 60, 0, 3, strip64}, {11005, 56, 28, 1, 3, sign64}};
+static const pic_op strip64[] = {{9047, OP_COPY, 0, 0, 0, 79, 29, 0, 0}, {9047, OP_COPY, 0, 40, 31, 50, 52, 29, 31},
+                                 {9045, OP_COPY, 0, 35, 31, 46, 52, 43, 31}};
+static const pic_op strip32[] = {{9047, OP_COPY, 0, 0, 0, 79, 29, 0, 0},   {9046, OP_COPY, 0, 36, 31, 46, 52, 30, 31},
+                                 {9044, OP_COPY, 0, 35, 31, 44, 52, 44, 31}, {0, OP_CLEAR, 0, 30, 37, 33, 39, 0, 0},
+                                 {0, OP_CLEAR, 0, 30, 40, 32, 42, 0, 0},     {0, OP_CLEAR, 0, 30, 43, 34, 43, 0, 0},
+                                 {0, OP_CLEAR, 0, 30, 44, 33, 46, 0, 0}};
+static const pic_op sign64[] = {{8289, OP_COPY, 0, 2, 0, 30, 27, 0, 0}, {8289, OP_COPY, 0, 43, 0, 53, 27, 30, 0},
+                                {8287, OP_COPY, 0, 42, 0, 52, 27, 43, 0}};
+static const pic_op sign32[] = {{8289, OP_COPY, 0, 0, 0, 30, 27, 0, 0},  {8288, OP_COPY, 0, 43, 0, 52, 27, 32, 0},
+                                {8286, OP_COPY, 0, 44, 0, 53, 27, 44, 0}, {0, OP_CLEAR, 0, 32, 8, 36, 10, 0, 0},
+                                {0, OP_CLEAR, 0, 32, 11, 35, 11, 0, 0},   {0, OP_CLEAR, 0, 32, 12, 34, 14, 0, 0},
+                                {0, OP_CLEAR, 0, 32, 15, 36, 18, 0, 0}};
+/* GND2 and GND4 in the CP strip (80x60): "ND" of ND2 (or ND4) one letter's width to the right, a G before it made from
+ * the D mirrored (its curve on the left), the top of the G's right stroke cut away (rows 11..17) and its bar drawn (an
+ * edge row of 11, two rows of 10, as the camera's strokes), the digit of ND2 (ND4) where it is. Laid out on the emulator */
+#define GND_STRIP(src)                                                                                                  \
+    {                                                                                                                   \
+        {src, OP_COPY, 0, 20, 0, 63, 29, 28, 0}, {src, OP_MIRROR, 0, 42, 0, 56, 29, 17, 0},                             \
+            {0, OP_CLEAR, 0, 29, 11, 33, 17, 0, 0}, {0, OP_FILL, 11, 25, 18, 31, 18, 0, 0},                             \
+            {0, OP_FILL, 10, 25, 19, 31, 20, 0, 0}, {src, OP_COPY, 0, 20, 31, 60, 53, 20, 31}                           \
+    }
+static const pic_op strip_gnd2[] = GND_STRIP(9044);
+static const pic_op strip_gnd4[] = GND_STRIP(9045);
+/* ND32's sign right after its strip, ND64's after its: pics_put's sign list takes them so */
+static const pic_def pic_defs[PICS] = {{9048, 80, 60, 0, PG_ND32, 7, strip32},     {8290, 56, 28, 1, PG_ND32, 7, sign32},
+                                       {11396, 80, 60, 0, PG_ND64, 3, strip64},    {11005, 56, 28, 1, PG_ND64, 3, sign64},
+                                       {14121, 80, 60, 0, PG_GND, 6, strip_gnd2}, {14122, 80, 60, 0, PG_GND, 6, strip_gnd4}};
 
 static u32 pic_obj[PICS];                   /* our objects (arena); 0 - not built */
-static u8 pics_state;                       /* 0 not tried yet, 1 built, 2 given up */
+static u8 pic_state[PICS];                  /* 0 not tried yet, 1 built, 2 given up */
 
 static u32 rd32(u32 a)
 {
@@ -351,14 +447,17 @@ static u32 pic_build(const pic_def *d, u8 *cv, u8 *src)
     mem_set(cv, 0, d->w * d->h);
     for (i = 0; i < d->nops; i++) {
         op = &d->ops[i];
-        if (op->pic && pic_decode(op->pic, d->w, d->h, src))
+        if ((op->kind == OP_COPY || op->kind == OP_MIRROR) && pic_decode(op->pic, d->w, d->h, src))
             return 0;
         for (y = op->sy0; y <= op->sy1; y++)
             for (x = op->sx0; x <= op->sx1; x++)
-                if (!op->pic)
+                if (op->kind == OP_CLEAR)
                     cv[y * d->w + x] = 0;
+                else if (op->kind == OP_FILL)
+                    cv[y * d->w + x] = op->ink;
                 else if (src[y * d->w + x])
-                    cv[(y - op->sy0 + op->dy) * d->w + x - op->sx0 + op->dx] = src[y * d->w + x];
+                    cv[(y - op->sy0 + op->dy) * d->w +
+                       (op->kind == OP_MIRROR ? op->dx + op->sx1 - x : x - op->sx0 + op->dx)] = src[y * d->w + x];
     }
     pic_outline(cv, d->w, d->h, d->sign);
     size = 4 + (pic_encode(cv, d->w, d->h, 0) + 4) / 5 * 8;
@@ -376,40 +475,58 @@ static u32 pic_build(const pic_def *d, u8 *cv, u8 *src)
     return (u32)obj;
 }
 
-static u32 pics_n(void)
+static int pic_needed(u32 i)
 {
-    return max == ND_MAX ? PICS : PICS / 2;
+    switch (pic_defs[i].group) {
+    case PG_ND32:
+        return max >= 5;
+    case PG_ND64:
+        return max == ND_MAX;
+    default:
+        return gnd_cp != 0;
+    }
 }
 
-/* Once, when the table is there: all of ours built, the table's numbers still the stub; otherwise none, given up */
+static const char *pic_what(u32 i)
+{
+    return pic_defs[i].group == PG_GND ? "GND2/GND4" : "ND32/ND64";
+}
+
+/* When the table is there: each picture needed and not tried yet built once, its number still the stub; a group with one
+ * picture that could not be made gets none (given up) */
 static void pics_build(void)
 {
     volatile const u32 *t = (volatile const u32 *)IMG_TABLE;
-    u8 *cv, *src;
-    u32 i;
+    u8 *cv = 0, *src;
+    u32 i, k;
 
     if (!table_ok())
         return;
-    pics_state = 2;
-    for (i = 0; i < pics_n(); i++)
+    for (i = 0; i < PICS; i++) {
+        if (pic_state[i] || !pic_needed(i))
+            continue;
+        pic_state[i] = 2;
         if (t[pic_defs[i].number] != IMG_STUB) {
-            log_printf(OMK_LOG_WARN, "live nd: picture %u not the stub, no ND32/ND64 pictures", pic_defs[i].number);
-            return;
+            log_printf(OMK_LOG_WARN, "live nd: picture %u not the stub, no %s pictures", pic_defs[i].number, pic_what(i));
+        } else {
+            if (!cv && !(cv = mem_alloc(2 * PIC_MAX)))
+                return;
+            src = cv + PIC_MAX;
+            if ((pic_obj[i] = pic_build(&pic_defs[i], cv, src))) {
+                pic_state[i] = 1;
+                continue;
+            }
+            log_printf(OMK_LOG_WARN, "live nd: picture %u could not be made, no %s pictures", pic_defs[i].number,
+                       pic_what(i));
         }
-    cv = mem_alloc(2 * PIC_MAX);
-    if (!cv)
-        return;
-    src = cv + PIC_MAX;
-    for (i = 0; i < pics_n(); i++)
-        if (!(pic_obj[i] = pic_build(&pic_defs[i], cv, src))) {
-            log_printf(OMK_LOG_WARN, "live nd: picture %u could not be made, no ND32/ND64 pictures", pic_defs[i].number);
-            mem_free(cv);
-            for (i = 0; i < PICS; i++)
-                pic_obj[i] = 0;             /* what was built stays in the arena: never in the table */
-            return;
-        }
-    mem_free(cv);
-    pics_state = 1;
+        for (k = 0; k < PICS; k++)          /* its group given up: what was built stays in the arena, never in the table */
+            if (pic_defs[k].group == pic_defs[i].group) {
+                pic_state[k] = 2;
+                pic_obj[k] = 0;
+            }
+    }
+    if (cv)
+        mem_free(cv);
 }
 
 /* Ours into the table where the stub is, the sign list's ND32 and ND64 choices at our numbers while they are the stub's
@@ -419,18 +536,18 @@ static u32 pics_put(void)
     volatile u32 *t = (volatile u32 *)IMG_TABLE, *l = (volatile u32 *)LV_LIST;
     u32 i, n = 0;
 
-    if (pics_state != 1 || !table_ok())
+    if (!table_ok())
         return 0;
-    for (i = 0; i < pics_n(); i++)
-        if (t[pic_defs[i].number] == IMG_STUB) {
+    for (i = 0; i < PICS; i++)
+        if (pic_state[i] == 1 && t[pic_defs[i].number] == IMG_STUB) {
             t[pic_defs[i].number] = pic_obj[i];
             n++;
         }
     for (i = 0; i < 4; i++)
         if (l[4 * i] != 0xffff || l[4 * i + 3] != 8286 + i)
             return n;                       /* not the list we know */
-    for (i = 4; i < 4 + pics_n() / 2; i++)
-        if (l[4 * i] == 0xffff && l[4 * i + 3] == LV_STOCK_PIC) {
+    for (i = 4; i < 6; i++)                 /* ND32's sign (pic_defs[1]), ND64's (pic_defs[3]) */
+        if (pic_state[2 * (i - 4) + 1] == 1 && l[4 * i] == 0xffff && l[4 * i + 3] == LV_STOCK_PIC) {
             l[4 * i + 3] = pic_defs[2 * (i - 4) + 1].number;
             n++;
         }
@@ -442,11 +559,15 @@ static u32 pics_put(void)
 int drv_nd_service(void)
 {
     int r = 0;
+    u32 i;
 
-    if (!max)
+    if (!max && !gnd_cp)
         return 0;
-    if (!pics_state)
-        pics_build();
+    for (i = 0; i < PICS; i++)
+        if (!pic_state[i] && pic_needed(i)) {
+            pics_build();
+            break;
+        }
     if (pics_put())
         r = 1;
     if (cp_entry_stock()) {
@@ -529,6 +650,68 @@ void drv_nd_state(u32 *m, u32 *number, u32 *put)
 #define NDP_AEV 200
 #define NDP_SUMS 8
 
+/* Live GND (API 23, core nd.c, module LIVEGND): while it is on, the CP strip's GND2 and GND4 are Live ND shots of 2 and 4
+ * frames (drv_gnd_force, below). Their frames are merged by us as ND32's (the mean), then the CPU takes the picture's rows through the firmware's
+ * window, past the data cache (the window map 0x60411572, as fxraw.c) before the firmware sees it, and multiplies every
+ * code over the black by a gain: 1 on the line's dark side (the sky: the mean, the light of one frame of 1/N of the
+ * time), N on its other side (the sum of the N frames: the whole time's light), and in between 2^(s x log2 N), s going
+ * from 0 to 1 across the transition. So the picture is the one a graduated ND filter of N in front of the lens gives with
+ * the frames' sum as exposure: the exposure is taken for the foreground at -log2 N EV (the camera meters Live ND for the
+ * mean), the sky keeps what one short frame keeps. The rows: GM_PITCH bytes, 10 pixels to 16 bytes, the first in the low
+ * bits (the RAW's format 0x107, fxraw.h); each Bayer channel is clipped at the merge's own clip level for it (ndp_limits:
+ * R, Gr, Gb, B, taken as the mosaic's RGGB from the buffer's corner). Rows and 10-pixel groups wholly on the dark side are
+ * not read at all; the window is mapped again every GM_CHUNK rows, so its semaphore is never held long. Measured with the
+ * test of this code (an ND32 picture, x2 on its lower half): 1.1 ms a row read and written, a whole frame about 4.4 s.
+ * The line: through the area's point (centre, position per mille of its height from the top), turned by the angle
+ * clockwise; at 0 the dark side is above it. The geometry is taken from core's setting at frame 0 */
+#define GM_PITCH 8384u
+#define GM_ROWS 3912u
+#define GM_WIDTH 5240u                      /* pixels a row, the pad included */
+#define GM_GROUPS 524u                      /* 16-byte groups a row */
+#define GM_AX 12                            /* the picture's area (fxraw.h): its corner, its size */
+#define GM_AY 12
+#define GM_AW 5184
+#define GM_AH 3888
+#define GM_BLACK 256u
+#define GM_MAX 4095u
+#define GM_CHUNK 32u
+#define GM_WIN_NOWAIT 1u
+#define GM_Q 16384                          /* Q14 */
+#define GM_HALF_MIN 8                       /* pixels: half the transition at least */
+enum { GM_ROWS_DONE, GM_GROUPS_DONE, GM_US, GM_MAPS, GM_MAP_US, GM_NOMAP, GM_SKIP, GM_CLIP, GM_LIT_SUM, GM_LIT_N, GM_DARK_SUM, GM_DARK_N, GM_BUS, GM_F0, GM_WORDS };
+
+/* 2^(i/256) in Q8, i = 0..256 */
+static const u16 gm_exp2[257] = {
+    256, 257, 257, 258, 259, 259, 260, 261, 262, 262, 263, 264, 264, 265, 266, 267,
+    267, 268, 269, 270, 270, 271, 272, 272, 273, 274, 275, 275, 276, 277, 278, 278,
+    279, 280, 281, 281, 282, 283, 284, 285, 285, 286, 287, 288, 288, 289, 290, 291,
+    292, 292, 293, 294, 295, 296, 296, 297, 298, 299, 300, 300, 301, 302, 303, 304,
+    304, 305, 306, 307, 308, 309, 309, 310, 311, 312, 313, 314, 314, 315, 316, 317,
+    318, 319, 320, 321, 321, 322, 323, 324, 325, 326, 327, 328, 328, 329, 330, 331,
+    332, 333, 334, 335, 336, 337, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346,
+    347, 348, 349, 350, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361,
+    362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377,
+    378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 391, 392, 393, 394,
+    395, 396, 397, 398, 399, 400, 401, 402, 403, 405, 406, 407, 408, 409, 410, 411,
+    412, 413, 415, 416, 417, 418, 419, 420, 421, 422, 424, 425, 426, 427, 428, 429,
+    431, 432, 433, 434, 435, 436, 438, 439, 440, 441, 442, 444, 445, 446, 447, 448,
+    450, 451, 452, 453, 454, 456, 457, 458, 459, 461, 462, 463, 464, 466, 467, 468,
+    470, 471, 472, 473, 475, 476, 477, 478, 480, 481, 482, 484, 485, 486, 488, 489,
+    490, 492, 493, 494, 496, 497, 498, 500, 501, 502, 504, 505, 506, 508, 509, 511,
+    512,
+};
+
+/* sin(i degrees) in Q14, i = 0..90 */
+static const u16 gm_sin90[91] = {
+    0, 286, 572, 857, 1143, 1428, 1713, 1997, 2280, 2563, 2845, 3126, 3406,
+    3686, 3964, 4240, 4516, 4790, 5063, 5334, 5604, 5872, 6138, 6402, 6664, 6924,
+    7182, 7438, 7692, 7943, 8192, 8438, 8682, 8923, 9162, 9397, 9630, 9860, 10087,
+    10311, 10531, 10749, 10963, 11174, 11381, 11585, 11786, 11982, 12176, 12365, 12551, 12733,
+    12911, 13085, 13255, 13421, 13583, 13741, 13894, 14044, 14189, 14330, 14466, 14598, 14726,
+    14849, 14968, 15082, 15191, 15296, 15396, 15491, 15582, 15668, 15749, 15826, 15897, 15964,
+    16026, 16083, 16135, 16182, 16225, 16262, 16294, 16322, 16344, 16362, 16374, 16382, 16384,
+};
+
 enum { EV_LIGHT = 1, EV_DARK, EV_REQ, EV_SUBMIT, EV_WAIT, EV_FWDONE, EV_DONE, EV_ALLOC, EV_TAKE, EV_RETIRE, EV_NOALLOC,
        EV_DROP, EV_LEFT, EV_TAKEN, EV_LIMITS, EV_FAIL };
 /* a shot's outcome (the summary) */
@@ -551,6 +734,12 @@ typedef struct {
 typedef struct {
     u8 nd, outcome;
     u8 frames, merged;                      /* light frames come in; frames in the picture */
+    u8 gnd, pad;                            /* a GND's step (0 - Live ND) */
+    u16 rows;                               /* its gain map: rows taken */
+    u16 skip, ms;                           /* rows not reached; its time */
+    u32 clip;                               /* codes clipped */
+    u16 lit, dark;                          /* test: the mean code before the gain, bright side and dark side */
+    u32 bus, f0;                            /* test: the picture's bus address; 1 - it is frame 0's buffer */
 } ndp_sum;
 
 typedef struct {
@@ -571,6 +760,13 @@ typedef struct {
     ndp_item pend[NDP_PEND], res[NDP_RES], jin[NDP_FULL];
     u32 shead, stail;                       /* the summaries: written by the task, read by the core loop */
     ndp_sum sums[NDP_SUMS];
+    u32 hooks, logged, merge;               /* the hooks in; the log's too; ND32 and ND64 merged (drv_nd_merge) */
+    u32 prop, seen;                         /* Live GND: the four calls' jumps in; the state last logged + 1 */
+    u32 gnd_on, gnd_pos, gnd_width;         /* Live GND, core's setting (drv_nd_gnd): on, per mille, per mille */
+    s32 gnd_angle;                          /* degrees */
+    u32 gnd;                                /* this shot: 0, or its GND's step (1 GND2, 2 GND4) */
+    s32 g_cx, g_cy, g_dx, g_dy, g_half;     /* its line (gm_setup) */
+    u32 gm[GM_WORDS];                       /* its gain map's record */
     ndp_ev tev[NDP_TEV];                    /* the task's (ISEQ, CPU 0) */
     ndp_ev iev[NDP_IEV];                    /* the interrupts' (end callbacks) */
     ndp_ev aev[NDP_AEV];                    /* the frames' pool's allocations (any CPU) */
@@ -593,6 +789,8 @@ u32 drv_fw_buf_release(u32 id);
 void drv_ndp_req(u32 req);
 void drv_ndp_fwdone(u32 result, u32 dark);
 void drv_ndp_done(u32 result);
+u32 drv_fw_win_map(u32 bus, u32 flags);     /* thunks.s: 0x60411572 */
+u32 drv_fw_win_unmap(u32 win);
 
 /* thunks.s: ND32's and ND64's slowest frame and the shutter speed's lookups (the exposure module, any CPU). Word 0: 0 -
  * 1/8 s (4 s and 8 s in all), 1 - 2 s and 1 s (60 s in all, as ND16): only while our merge is in. 64 bytes, own cache
@@ -604,8 +802,73 @@ static void nd_long_set(u32 on)
     *(volatile u32 *)((u32)drv_nd_long + UNCACHED) = on;
 }
 
+/* Live GND's shot. This firmware keeps the OM-3's Live GND settings and its CP strip cells (emulator, E148): 2166
+ * MODE_DIGITAL_GND (on), 2167 MODE_DIGITAL_GND_NUMBER (1 GND2, 2 GND4, 3 GND8), 2168 MODE_DIGITAL_GND_FILTER, the line's
+ * 2169..2172 and 2175; the CP values 9..13 (cp_apply lets in 9 and 10) set 2166 and 2167 and the strip shows "Live GND :
+ * GND4(2EV)"; 2166 and 2167 reach properties 43329 and 43345 (as on the OM-3) and 2166 stays on in P and A, where the
+ * camera clears Live ND (1709). What it lacks is the shot: the exposure module (its provider 0x6023dabe: +28 on, +29 the
+ * number, from 7745 and 7761 by the property reader 0x6005faa9) and the still sequence (its Live ND mode, from 7745)
+ * know Live ND only. The OM-3 1.1 (E147) has the same exposure code (0x6031a796 as 0x6023c7c1, the same Tv tables) with
+ * GND's own pair of inputs beside ND's (43329: on +60, number +61; frames 1 << number, 0x6031ac38), nothing there that
+ * looks at the mode. Here four calls of the reader (drv_tramp_gnd_a..d, thunks.s: the provider's two, the still set-up's,
+ * the shooting code's reader 0x602bbed5) answer 7745 with 1 and 7761 with the GND number while drv_gnd_force holds it
+ * (the reader's own entry, patched, made starts crash: every CPU runs it all the time): a Live ND shot of 2 or 4 frames, which OMKit's merge and
+ * gain map make a GND2 or GND4. The service sets the word with LIVEGND on, the CP choice (2228) at GND2 or GND4, 2166 on
+ * and the mode dial at P, A, S or M (MODE_EXPOSE, setting 24: P 3, A 4, S 5, M 6 - the emulator's dial; movie 76, ART
+ * 70, SCN 11, AUTO 7).
+ * Word 0: 0, or the number; 64 bytes, own cache lines, through the uncached alias only (any CPU reads properties) */
+#define ID_ND_ON 1709
+#define ID_GND_ON 2166
+#define ID_GND_NUMBER 2167
+#define ID_GND_FILTER 2168                  /* the strip's "Filter Type": logged only so far */
+#define ID_EXPOSE 24
+#define EXPOSE_P 3
+#define EXPOSE_M 6
+#define CP_GND2 9                           /* 2228's values for GND2 and GND4 */
+#define CP_GND4 10
+u32 drv_gnd_force[16] __attribute__((aligned(64), section(".data.cpu_shared")));
+extern void drv_tramp_gnd_a(void), drv_tramp_gnd_b(void), drv_tramp_gnd_c(void), drv_tramp_gnd_d(void);
+/* the four calls: each site's first five bytes, as the firmware has them */
+static const struct {
+    u32 site;
+    u8 before[5];
+    void (*tramp)(void);
+} gnd_sites[] = {
+    {0x6023dd18, {0xdd, 0x91, 0x1d, 0xe2, 0xff}, drv_tramp_gnd_a},  /* the provider: call (7745) */
+    {0x6023dd27, {0x2c, 0x51, 0x1e, 0x90, 0x00}, drv_tramp_gnd_b},  /* the provider: mov 7761,d0; mov 0,a0 */
+    {0x60467981, {0xdd, 0x28, 0x81, 0xbf, 0xff}, drv_tramp_gnd_c},  /* the still set-up: call (7745) */
+    {0x602bbf01, {0xdd, 0xa8, 0x3b, 0xda, 0xff}, drv_tramp_gnd_d},  /* the shooting code's reader: call */
+};
+/* the shooting-kind function's GND test (mov (28,sp),a0; cmp 1,a0; bne): kind 37, GND, is a leftover of the OM-3 here (the
+ * camera showed HDR and crashed after the shot; the camera keeps 2166 on after the CP strip leaves GND, and starts with it
+ * on froze, with or without LIVEGND); drv_tramp_gnd_kind makes it 11, Live ND, while the force is set, else passes GND
+ * over. In from core's start (drv_gnd_guard), whatever the modules */
+#define GND_KIND_SITE 0x602debb3u
+extern void drv_tramp_gnd_kind(void);
+static u32 gnd_guard_in;
+
+/* Core's start: the shot kind never 37. 0, or as drv_code_jump (nothing changed) */
+int drv_gnd_guard(void)
+{
+    static const u8 kind[5] = {0x5c, 0x1c, 0xb0, 0x01, 0xc9};
+    int rc;
+
+    if (gnd_guard_in)
+        return 0;
+    *(volatile u32 *)((u32)drv_gnd_force + UNCACHED) = 0;
+    rc = drv_code_jump(GND_KIND_SITE, kind, (void *)drv_tramp_gnd_kind);
+    gnd_guard_in = !rc;
+    return rc;
+}
+
+static void gnd_force_set(u32 number)
+{
+    *(volatile u32 *)((u32)drv_gnd_force + UNCACHED) = number;
+}
+
 static volatile ndp_t *ndp;                 /* set once, before the hooks */
 static u32 ndp_log;
+static void gm_setup(volatile ndp_t *p);
 
 static void ndp_put(volatile ndp_ev *list, volatile u32 *n, u32 max, u32 kind, u32 a, u32 b, u32 c)
 {
@@ -638,6 +901,21 @@ static void ndp_summary(volatile ndp_t *p, u32 outcome, u32 merged)
     s->outcome = outcome;
     s->frames = p->frames < 255 ? p->frames : 255;
     s->merged = merged < 255 ? merged : 255;
+    s->gnd = p->gnd;
+    s->rows = s->skip = s->ms = 0;
+    s->clip = 0;
+    s->lit = s->dark = 0;
+    s->bus = s->f0 = 0;
+    if (p->gnd && outcome == OUT_MERGED) {
+        s->rows = p->gm[GM_ROWS_DONE];
+        s->skip = p->gm[GM_SKIP] + p->gm[GM_NOMAP];
+        s->ms = p->gm[GM_US] / 1000u;
+        s->clip = p->gm[GM_CLIP];
+        s->lit = p->gm[GM_LIT_N] ? p->gm[GM_LIT_SUM] / p->gm[GM_LIT_N] : 0;
+        s->dark = p->gm[GM_DARK_N] ? p->gm[GM_DARK_SUM] / p->gm[GM_DARK_N] : 0;
+        s->bus = p->gm[GM_BUS];
+        s->f0 = p->gm[GM_F0];
+    }
     p->shead++;
 }
 
@@ -868,8 +1146,12 @@ static u32 ndp_take_frame(volatile ndp_t *p, u32 idx, u32 id, u32 ctx)
             ndp_summary(p, OUT_NEVER, 0);
         }
         p->take = 0;
-        p->nd = drv_setting_read(ID_ND);
-        if (p->nd <= ND_STOCK_MAX) {        /* ND2..ND16: the camera's own */
+        /* Live GND's shot: the frames our hook asked for (drv_gnd_force, the GND number); else the camera's Live ND */
+        p->gnd = p->gnd_on ? *(volatile u32 *)((u32)drv_gnd_force + UNCACHED) : 0;
+        p->nd = p->gnd ? p->gnd : drv_setting_read(ID_ND);
+        if (p->gnd)
+            gm_setup(p);
+        else if (p->nd <= ND_STOCK_MAX || !p->merge) {  /* the camera's own: ND2..ND16, ND32 and ND64 without merge */
             if (ndp_log)
                 ndp_task(p, EV_TAKE, 0, id, p->nd | 0x40);
             return 0;
@@ -971,6 +1253,253 @@ static int ndp_finish(volatile ndp_t *p)
     return p->nres == 1;
 }
 
+/* Live GND's window: the bank mapped now (its window address, 0 - none) and the counts */
+typedef struct {
+    u32 bank, win, maps, map_us, nomap;
+} gm_win;
+
+static void gm_unmap(gm_win *m)
+{
+    if (m->win)
+        drv_fw_win_unmap(m->win);
+    m->win = 0;
+}
+
+/* Where the CPU reaches the row at bus (GM_PITCH bytes), past the cache: the DRAM's uncached alias, or the window of its
+ * bank (mapped if another one or none is); 0 - not reachable (a row across two banks, the map refused) */
+static volatile u32 *gm_at(gm_win *m, u32 bus)
+{
+    u32 k = op_bus_kind(bus, GM_PITCH), t, i, w = 0;
+
+    if (k == OP_BUS_DIRECT)
+        return (volatile u32 *)op_direct(bus);
+    if (k != OP_BUS_WINDOW)
+        return 0;
+    if (!m->win || (bus & ~OP_BANK_MASK) != m->bank) {
+        gm_unmap(m);
+        t = drv_ticks();
+        for (i = 0; i < 5; i++) {
+            w = drv_fw_win_map(bus, GM_WIN_NOWAIT);
+            if (w && !op_win_ok(bus, w)) {
+                drv_fw_win_unmap(w);
+                w = 0;
+            }
+            if (w)
+                break;
+            drv_sleep(1);
+        }
+        m->map_us += drv_ticks_since(t);
+        if (!w) {
+            m->nomap++;
+            return 0;
+        }
+        m->maps++;
+        m->win = w;
+        m->bank = bus & ~OP_BANK_MASK;
+    }
+    return (volatile u32 *)((m->win & ~OP_BANK_MASK) | (bus & OP_BANK_MASK));
+}
+
+/* sin of a degrees (any), Q14 */
+static s32 gm_sin(s32 a)
+{
+    s32 s = 1;
+
+    a %= 360;
+    if (a < 0)
+        a += 360;
+    if (a >= 180) {
+        a -= 180;
+        s = -1;
+    }
+    if (a > 90)
+        a = 180 - a;
+    return s * (s32)gm_sin90[a];
+}
+
+/* This shot's line from core's setting (ISEQ task, frame 0): d(x, y) = (x - cx) dx + (y - cy) dy, Q14 pixels, grows
+ * towards the bright side */
+static void gm_setup(volatile ndp_t *p)
+{
+    s32 a = p->gnd_angle, half = (s32)(p->gnd_width * (u32)GM_AH / 2000u);
+
+    if (half < GM_HALF_MIN)
+        half = GM_HALF_MIN;
+    p->g_cx = GM_AX + GM_AW / 2;
+    p->g_cy = GM_AY + (s32)(p->gnd_pos * (u32)GM_AH / 1000u);
+    p->g_dx = -gm_sin(a);
+    p->g_dy = gm_sin(a + 90);
+    p->g_half = half;
+}
+
+/* The gain at d (Q14 pixels from the line), Q8: 256 on the dark side, 256 << n on the bright side, 2^(S(s) n) between
+ * (s = 0..1 across 2 halfq, S the smoothstep 3s^2 - 2s^3: no kink where the transition starts and ends, which the eye
+ * saw as a line); rcp = 2^30 / (2 halfq) */
+static u32 gm_gain(s32 d, s32 halfq, u32 rcp, u32 n)
+{
+    s32 t = d + halfq;
+    u32 i;
+
+    if (t <= 0)
+        return 256;
+    if (t >= 2 * halfq)
+        return 256u << n;
+    i = ((u32)t >> 6) * rcp >> 16;
+    if (i > 256)
+        i = 256;
+    i = i * i * (768u - 2u * i) >> 16;      /* smoothstep, 0..256 */
+    if (n == 1)
+        return gm_exp2[i];
+    i *= 2;
+    return i <= 256 ? gm_exp2[i] : 2u * gm_exp2[i - 256];
+}
+
+/* One 16-byte group of 10 codes: each over the black times its gain g[k] (Q8; 256 unchanged), clipped at ce (even
+ * columns) or co (odd); bits 120..127 kept. The codes clipped */
+static u32 gm_group(volatile u32 *gw, const u32 *g, u32 ce, u32 co)
+{
+    u32 w0 = gw[0], w1 = gw[1], w2 = gw[2], w3 = gw[3], v[10], k, x, lim, c = 0;
+
+    v[0] = w0 & 0xfffu;
+    v[1] = w0 >> 12 & 0xfffu;
+    v[2] = (w0 >> 24 | w1 << 8) & 0xfffu;
+    v[3] = w1 >> 4 & 0xfffu;
+    v[4] = w1 >> 16 & 0xfffu;
+    v[5] = (w1 >> 28 | w2 << 4) & 0xfffu;
+    v[6] = w2 >> 8 & 0xfffu;
+    v[7] = w2 >> 20 & 0xfffu;
+    v[8] = w3 & 0xfffu;
+    v[9] = w3 >> 12 & 0xfffu;
+    for (k = 0; k < 10; k++) {
+        if (g[k] == 256u || v[k] <= GM_BLACK)
+            continue;
+        x = GM_BLACK + ((v[k] - GM_BLACK) * g[k] >> 8);
+        lim = k & 1 ? co : ce;
+        if (x > lim) {
+            x = lim;
+            c++;
+        }
+        v[k] = x;
+    }
+    gw[0] = v[0] | v[1] << 12 | v[2] << 24;
+    gw[1] = v[2] >> 8 | v[3] << 4 | v[4] << 16 | v[5] << 28;
+    gw[2] = v[5] >> 4 | v[6] << 8 | v[7] << 20;
+    gw[3] = v[8] | v[9] << 12 | (w3 & 0xff000000u);
+    return c;
+}
+
+/* One 16-byte group of 10 codes at the full gain 2^n: each over the black shifted, clipped as gm_group. The codes clipped */
+static u32 gm_group_full(volatile u32 *gw, u32 n, u32 ce, u32 co)
+{
+    u32 w0 = gw[0], w1 = gw[1], w2 = gw[2], w3 = gw[3], v[10], k, x, lim, c = 0;
+
+    v[0] = w0 & 0xfffu;
+    v[1] = w0 >> 12 & 0xfffu;
+    v[2] = (w0 >> 24 | w1 << 8) & 0xfffu;
+    v[3] = w1 >> 4 & 0xfffu;
+    v[4] = w1 >> 16 & 0xfffu;
+    v[5] = (w1 >> 28 | w2 << 4) & 0xfffu;
+    v[6] = w2 >> 8 & 0xfffu;
+    v[7] = w2 >> 20 & 0xfffu;
+    v[8] = w3 & 0xfffu;
+    v[9] = w3 >> 12 & 0xfffu;
+    for (k = 0; k < 10; k++) {
+        if (v[k] <= GM_BLACK)
+            continue;
+        x = GM_BLACK + ((v[k] - GM_BLACK) << n);
+        lim = k & 1 ? co : ce;
+        if (x > lim) {
+            x = lim;
+            c++;
+        }
+        v[k] = x;
+    }
+    gw[0] = v[0] | v[1] << 12 | v[2] << 24;
+    gw[1] = v[2] >> 8 | v[3] << 4 | v[4] << 16 | v[5] << 28;
+    gw[2] = v[5] >> 4 | v[6] << 8 | v[7] << 20;
+    gw[3] = v[8] | v[9] << 12 | (w3 & 0xff000000u);
+    return c;
+}
+
+/* The gain map on the picture in buffer id (ISEQ task, CPU 0; the firmware has not seen the picture yet) */
+static void gm_run(volatile ndp_t *p, u32 id)
+{
+    volatile u32 *gm = p->gm, *r;
+    gm_win m = {0, 0, 0, 0, 0};
+    s32 halfq = p->g_half * GM_Q, dx = p->g_dx, d0, d1, da, db;
+    u32 bus = drv_fw_buf_addr(id), n = p->gnd, rcp = (1u << 30) / (u32)(2 * halfq), g[10], clip[4], y, i, k, t, c = 0,
+        since = 0, ce, co, groups = 0, full = 256u << n, gr;
+
+    for (i = 0; i < GM_WORDS; i++)
+        gm[i] = 0;
+    for (i = 0; i < 4; i++)
+        clip[i] = p->rect[i] && p->rect[i] < GM_MAX ? p->rect[i] : GM_MAX;
+    t = drv_ticks();
+    for (y = 0; y < GM_ROWS; y++) {
+        d0 = -p->g_cx * dx + ((s32)y - p->g_cy) * p->g_dy;
+        d1 = d0 + (s32)(GM_WIDTH - 1) * dx;
+        if ((d0 > d1 ? d0 : d1) <= -halfq) {  /* the dark side: as merged; test: every 64th row's mean */
+            if (!(y & 63) && (r = gm_at(&m, bus + y * GM_PITCH)) != 0)
+                for (i = 0; i < GM_GROUPS; i += 8) {
+                    gm[GM_DARK_SUM] += r[4u * i] & 0xfffu;
+                    gm[GM_DARK_N]++;
+                }
+            continue;
+        }
+        if (!(since++ % GM_CHUNK))
+            gm_unmap(&m);
+        r = gm_at(&m, bus + y * GM_PITCH);
+        if (!r) {
+            gm[GM_SKIP]++;
+            continue;
+        }
+        ce = clip[(y & 1) << 1];
+        co = clip[(y & 1) << 1 | 1];
+        if (!(y & 63))                      /* test: the mean code before the gain */
+            for (i = 0; i < GM_GROUPS; i += 8) {
+                gm[GM_LIT_SUM] += r[4u * i] & 0xfffu;
+                gm[GM_LIT_N]++;
+            }
+        if (!dx) {                          /* a level line: one gain for the row */
+            gr = gm_gain(d0, halfq, rcp, n);
+            if (gr == full)
+                for (i = 0; i < GM_GROUPS; i++)
+                    c += gm_group_full(r + 4u * i, n, ce, co);
+            else if (gr != 256u) {
+                for (k = 0; k < 10; k++)
+                    g[k] = gr;
+                for (i = 0; i < GM_GROUPS; i++)
+                    c += gm_group(r + 4u * i, g, ce, co);
+            }
+            groups += GM_GROUPS;
+            gm[GM_ROWS_DONE]++;
+            continue;
+        }
+        for (i = 0, da = d0; i < GM_GROUPS; i++, da += 10 * dx) {
+            db = da + 9 * dx;
+            if ((da > db ? da : db) <= -halfq)
+                continue;
+            if ((da < db ? da : db) >= halfq) {
+                c += gm_group_full(r + 4u * i, n, ce, co);
+            } else {
+                for (k = 0; k < 10; k++)
+                    g[k] = gm_gain(da + (s32)k * dx, halfq, rcp, n);
+                c += gm_group(r + 4u * i, g, ce, co);
+            }
+            groups++;
+        }
+        gm[GM_ROWS_DONE]++;
+    }
+    gm_unmap(&m);
+    gm[GM_US] = drv_ticks_since(t);
+    gm[GM_MAPS] = m.maps;
+    gm[GM_MAP_US] = m.map_us;
+    gm[GM_NOMAP] = m.nomap;
+    gm[GM_CLIP] = c;
+    gm[GM_GROUPS_DONE] = groups;
+    gm[GM_BUS] = bus;
+}
+
 /* At the firmware's light request q (its list: frame 0 alone): ours finished into one picture, handed to the list as its
  * 2nd entry, and q changed to it twice */
 static void ndp_take_end(volatile ndp_t *p, volatile u32 *q)
@@ -990,6 +1519,10 @@ static void ndp_take_end(volatile ndp_t *p, volatile u32 *q)
     if (p->busy || p->bad || !ndp_finish(p))
         goto fail;
     f = &p->res[0];
+    if (p->gnd) {
+        gm_run(p, f->id);                   /* Live GND: the gain map, before the firmware sees the picture */
+        p->gm[GM_F0] = f->id == p->f0.id;
+    }
     if (f->id != p->f0.id) {                /* the firmware's list: frame 0 and our picture, both freed by it */
         e = (volatile u16 *)(NDP_ENTRY + 10);
         e[0] = f->id;
@@ -1098,47 +1631,144 @@ void drv_ndp_done(u32 result)
         ndp_put(p->iev, &p->niev, NDP_IEV, EV_DONE, 0, 0, result);
 }
 
-/* The merge's hooks in, once; log: every event of an ND32 or ND64 shot to the log, the end callbacks and the pool's
- * allocations too (0, or as drv_nd_install: 1 unexpected bytes, 2; -1 no memory) */
-int drv_nd_merge(u32 log)
+/* The merge's hooks in, once (and the log's, once asked for): 0, or as drv_nd_install (1 unexpected bytes, 2), -1 no
+ * memory. Core task */
+static int ndp_install(u32 log)
 {
     static const u8 frame[5] = {0x93, 0x86, 0x83, 0x9a, 0x00};
     static const u8 req[5] = {0x93, 0x0c, 0x00, 0x42, 0x04};
     static const u8 done[5] = {0xcf, 0xe0, 0xf8, 0xfe, 0xb0};
     static const u8 alloc[5] = {0x43, 0x18, 0xfc, 0xcf, 0x02};
-    volatile ndp_t *p;
+    volatile ndp_t *p = ndp;
     u32 i;
     int rc = 0;
 
-    if (ndp)
-        return 0;
-    if (!max)
-        return -1;
-    p = mem_alloc(sizeof(ndp_t));
-    if (!p)
-        return -1;
-    for (i = 0; i < sizeof(ndp_t) / 4; i++)
-        ((volatile u32 *)p)[i] = 0;
-    ndp_log = log;
-    ndp = p;                                /* before the hooks: they look at it */
-    if (log) {                              /* these only record */
+    if (!p) {
+        p = mem_alloc(sizeof(ndp_t));
+        if (!p)
+            return -1;
+        for (i = 0; i < sizeof(ndp_t) / 4; i++)
+            ((volatile u32 *)p)[i] = 0;
+        ndp = p;                            /* before the hooks: they look at it */
+    }
+    if (log && !p->logged) {                /* these only record */
         rc = drv_code_jump(NDP_LDONE_SITE, done, (void *)drv_tramp_ndp_ldone);
         if (!rc)
             rc = drv_code_jump(NDP_DDONE_SITE, done, (void *)drv_tramp_ndp_ddone);
         if (!rc)
             rc = drv_code_jump(NDP_ALLOC_SITE, alloc, (void *)drv_tramp_ndp_alloc);
+        if (rc)
+            return rc == 1 ? 1 : 2;
+        p->logged = 1;
+        ndp_log = 1;
     }
-    if (!rc)
+    if (!p->hooks) {
         rc = drv_code_jump(NDP_REQ_SITE, req, (void *)drv_tramp_ndp_req);
-    if (!rc)                                /* the frame's last: until it is in, the request's hook sees no shot of ours */
-        rc = drv_code_jump(NDP_FRAME_SITE, frame, (void *)drv_tramp_ndp_frame);
-    if (rc)
-        return rc == 1 ? 1 : 2;             /* those in stay: without the frame's they do nothing */
+        if (!rc)                            /* the frame's last: until it is in, the request's hook sees no shot of ours */
+            rc = drv_code_jump(NDP_FRAME_SITE, frame, (void *)drv_tramp_ndp_frame);
+        if (rc)
+            return rc == 1 ? 1 : 2;         /* those in stay: without the frame's they do nothing */
+        p->hooks = 1;
+    }
+    return 0;
+}
+
+/* Every frame of ND32 and ND64 merged; log: every event of those shots (and of Live GND's) to the log, the end callbacks
+ * and the pool's allocations too (0, or as ndp_install; -1 also: ND32 and ND64 not installed) */
+int drv_nd_merge(u32 log)
+{
+    int rc;
+
+    if (!max)
+        return -1;
+    rc = ndp_install(log);
+    if (rc || ndp->merge)
+        return rc;
+    ndp->merge = 1;
     nd_long_set(1);
     log_printf(OMK_LOG_INFO, "live nd: every frame of %s merged by OMKit, frames up to %s (60 s in all)%s",
                max > 5 ? "ND32 and ND64" : "ND32", max > 5 ? "2 s at ND32, 1 s at ND64" : "2 s",
                log ? "; every shot's events to the log" : "");
     return 0;
+}
+
+/* Live GND: on - GND2 and GND4 in the CP strip (and the CP Button Settings), their shots made from the next one, with the
+ * line through the area's centre at position per mille of its height from the top, turned by angle degrees clockwise,
+ * its transition width per mille of the height (core checked them); off - the cells out again. 0, or as ndp_install
+ * (1 - 2228's record not as expected, 2 - the shot kind's guard or a call's jump not in: the force never set) */
+int drv_nd_gnd(u32 on, u32 position, s32 angle, u32 width)
+{
+    u32 i;
+    int rc = ndp_install(0);
+
+    if (rc)
+        return rc;
+    if (on && !ndp->prop) {                 /* in once, idle until the service sets the word */
+        if (!cp_rec_ok())
+            return 1;
+        if (!gnd_guard_in)                  /* the shot kind must follow the force: core's start put it in */
+            return 2;
+        gnd_force_set(0);                   /* each trampoline is the firmware's call while the word is 0 */
+        for (i = 0; i < sizeof(gnd_sites) / sizeof(gnd_sites[0]); i++) {
+            rc = drv_code_jump(gnd_sites[i].site, gnd_sites[i].before, (void *)gnd_sites[i].tramp);
+            if (rc && !(rc == 1 && gnd_sites[i].before[0] != *(volatile u8 *)(gnd_sites[i].site + UNCACHED) &&
+                        *(volatile u8 *)(gnd_sites[i].site + UNCACHED) == 0xdc))
+                return 2;                   /* (a site already ours, from an earlier call, is fine) */
+        }
+        ndp->prop = 1;
+    }
+    if (!on)
+        gnd_force_set(0);
+    if (gnd_cp != on && cp_rec_ok()) {
+        gnd_cp = on;
+        cp_apply();
+    }
+    ndp->gnd_pos = position;
+    ndp->gnd_angle = angle;
+    ndp->gnd_width = width;
+    ndp->gnd_on = on;                       /* last: the ISEQ task takes the rest at a shot's frame 0 */
+    return 0;
+}
+
+/* Live GND: the force word from the CP choice (2228 at GND2 or GND4), the camera's GND setting, its Live ND (1709) and the
+ * mode dial, logged at each change. 1709 on is required: the camera sets its memory up for a Live ND shot only then (in
+ * S and M the strip's GND leaves it on when reached from a Live ND step; A and P always clear it). A shot made with 1709
+ * off took a buffer something else wrote too: the picture in bands of garbage, and the freezes in A after the shot.
+ * Core loop */
+void drv_nd_gnd_service(void)
+{
+    volatile ndp_t *p = ndp;
+    u32 mode, nd_on, nd_n, cp, on, number, filter, force = 0, state;
+
+    if (!p || !p->prop)
+        return;
+    mode = drv_setting_read(ID_EXPOSE);
+    nd_on = drv_setting_read(ID_ND_ON);
+    nd_n = drv_setting_read(ID_ND);
+    cp = drv_setting_read(ID_CP);
+    on = drv_setting_read(ID_GND_ON);
+    number = drv_setting_read(ID_GND_NUMBER);
+    filter = drv_setting_read(ID_GND_FILTER);
+    if (p->gnd_on && (cp == CP_GND2 || cp == CP_GND4) && on == 1 && (number == 1 || number == 2) && nd_on == 1 &&
+        mode >= EXPOSE_P && mode <= EXPOSE_M)
+        force = number;
+    if (*(volatile u32 *)((u32)drv_gnd_force + UNCACHED) != force)
+        gnd_force_set(force);
+    state = (mode & 0xff) | (nd_on & 1) << 8 | (on & 0xf) << 12 | (number & 0xf) << 16 | (filter & 0xf) << 20 |
+            force << 24 | (cp & 0xf) << 28;
+    state ^= (nd_n & 0xf) << 9;
+    if (p->seen == state + 1)
+        return;
+    p->seen = state + 1;
+    log_printf(OMK_LOG_INFO, "live gnd: mode %u (P3 A4 S5 M6), CP %u (GND2 9, GND4 10), GND %s (%u), number %u, filter %u, "
+               "Live ND %s, step %u: %s", mode, cp,
+               on == 1 ? "on" : "off", on, number, filter, nd_on == 1 ? "on" : "off", nd_n,
+               force ? (force == 1 ? "GND2, 2 frames" : "GND4, 4 frames") :
+               cp != CP_GND2 && cp != CP_GND4 ? "no GND (not chosen in the CP strip)" :
+               on != 1 ? "no GND (2166 off)" :
+               number != 1 && number != 2 ? "no GND (only GND2 and GND4)" :
+               nd_on != 1 ? "no GND: the camera's Live ND off (reach GND from a Live ND step, S or M)" :
+               "no GND in this mode (P, A, S and M only)");
 }
 
 static const char *const ndp_outcomes[] = {"?", "merged", "the camera's own merge: a job of ours never ended (until the "
@@ -1279,9 +1909,18 @@ void drv_nd_merge_service(void)
     p->ntev = p->niev = p->naev = 0;
     while (p->stail != p->shead) {
         s = &p->sums[p->stail % NDP_SUMS];
-        if (s->outcome == OUT_MERGED)
+        if (s->outcome == OUT_MERGED && s->gnd)
+            log_printf(s->skip ? OMK_LOG_WARN : OMK_LOG_INFO, "live gnd: GND%u shot, %u of %u frames merged%s, the gain "
+                       "map on %u rows in %u ms, %u codes clipped (mean %u lit, %u dark; %08x, %s)%s", 1u << s->gnd, s->merged, s->frames,
+                       s->merged == s->frames ? "" : " (some lost)", s->rows, s->ms, s->clip, s->lit, s->dark, s->bus,
+                       s->f0 ? "frame 0" : "merge",
+                       s->skip ? " - SOME ROWS NOT REACHED: the gain missing there" : "");
+        else if (s->outcome == OUT_MERGED)
             log_printf(OMK_LOG_INFO, "live nd: ND%u shot, %u of %u frames merged%s", 1u << s->nd, s->merged, s->frames,
                        s->merged == s->frames ? "" : " (some lost)");
+        else if (s->gnd)
+            log_printf(OMK_LOG_WARN, "live gnd: GND%u shot, %u frames: %s; no gain map", 1u << s->gnd, s->frames,
+                       ndp_outcomes[s->outcome < sizeof(ndp_outcomes) / sizeof(ndp_outcomes[0]) ? s->outcome : 0]);
         else
             log_printf(OMK_LOG_WARN, "live nd: ND%u shot, %u frames: %s", 1u << s->nd, s->frames,
                        ndp_outcomes[s->outcome < sizeof(ndp_outcomes) / sizeof(ndp_outcomes[0]) ? s->outcome : 0]);

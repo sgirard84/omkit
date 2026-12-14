@@ -112,6 +112,14 @@ nd_slow_back = 0x6023bcc9;              /* the Live ND slowest frame 0x6023bcc4 
 nd_slow_store = 0x6023bce7;             /* its movhu d0,(4,a1); retf [],0 */
 nd_total_back = 0x6023c8ca;             /* frame -> total after its lookup: mov (0xa26ffa10),d1 */
 nd_frame_back = 0x6023c94a;             /* total -> frame after its lookup: mov (0xa26ffa10),d1 */
+/* Live GND, nddrv.c: the property reader and the four calls' returns (thunks.s, drv_tramp_gnd_a..d) */
+gnd_reader = 0x6005faa9;
+gnd_a_back = 0x6023dd1f;
+gnd_b_back = 0x6023dd34;
+gnd_c_back = 0x60467988;
+gnd_d_back = 0x602bbf08;
+gnd_kind_next = 0x602debbe;
+gnd_kind_ret = 0x602dec5c;              /* the shot kind function's common end, d0 the kind */
 /* the Live ND merge, nddrv.c ([LIVEND] merge): the ISEQ composition and its job 11 */
 ndp_frame_back = 0x6067c8ce;            /* a frame in 0x6067c8c9, past mov a0,a3; mov d1,d2; mov d0,d3; mov 0,a2 */
 ndp_req_back = 0x6067ceef;              /* job 11's request 0x6067ceea, past mov a0,a3; clr d3; clr d0; mov d0,(4,sp) */

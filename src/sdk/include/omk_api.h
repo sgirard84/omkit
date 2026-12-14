@@ -8,7 +8,7 @@
 #include "omk_types.h"
 #include "omk_events.h"
 
-#define OMK_API_VERSION 22
+#define OMK_API_VERSION 23
 
 #define OMK_LOG_OFF 0
 #define OMK_LOG_ERROR 1
@@ -141,6 +141,14 @@ typedef void (*omk_handler)(omk_ev *ev, void *data, void *ctx);
 typedef struct {
     u32 used, peak, allocs, fails, limit, fw_used;
 } omk_mem_info;
+
+/* API 23: Live GND's setting (nd_gnd) */
+typedef struct {
+    u32 on;                                 /* 1 - GND2 and GND4 in the CP strip, their shots made; 0 - out */
+    u32 position;                           /* the line through the picture's centre, per mille of its height from the top */
+    s32 angle;                              /* the line turned clockwise, degrees (-36000..36000); 0 - the dark side above */
+    u32 width;                              /* the transition, per mille (1..1000) of the picture's height */
+} omk_gnd;
 
 typedef struct {
     u32 version, size;
@@ -356,6 +364,15 @@ typedef struct {
      * A step above the camera's own outlives the module in the camera's settings: without it the camera shows an empty
      * row in the ND Number popup and shoots without ND (the module's documentation tells the user) */
     int (*nd_steps)(omk_mod *m, u32 max);
+
+    /* API 23. Live GND: while g->on, GND2 and GND4 in the camera's CP strip (P, A, S, M; Live ND2..ND64 untouched), their
+     * shots made by OMKit - a Live ND shot of 2 or 4 frames merged,
+     * then each code times a gain of 1 on the line's dark side, 2 (GND2) or 4 (GND4) on its other side and 2^(s log2 N)
+     * across the transition, before the camera makes the JPEG and the RAW of it. The camera meters Live ND for the
+     * frames' mean: the foreground comes out right when it is exposed -1 EV (GND2), -2 EV (GND4). One module (the first
+     * to call), at any time: a later call moves the line, the next shot takes it. 0; -1 bad; -2 not available on this
+     * firmware or the firmware is not as expected; -3 another module has the service */
+    int (*nd_gnd)(omk_mod *m, const omk_gnd *g);
 } omk_api;
 
 #define OMK_ND_STOCK 4                      /* API 22: ND16, the camera's own highest step */
